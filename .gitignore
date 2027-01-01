@@ -15,7 +15,7 @@ perf.data*
 # Property-test regressions are committed so failures replay; nothing to ignore here.
 
 # Claude Code
-# Shared project config (.claude/skills, .claude/settings.json, CLAUDE.md) is committed.
+# Shared project config (.claude/skills, CLAUDE.md) is committed.
 .claude/settings.local.json
 .claude/worktrees/
 .claude/todos/

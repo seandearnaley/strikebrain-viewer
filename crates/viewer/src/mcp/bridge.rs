@@ -415,6 +415,7 @@ impl McpHost {
                             }
                         }
                     }
+                    let _told = this.update(cx, AppView::mcp_server_ended);
                 }));
             }
             Err(err) => {
@@ -422,6 +423,12 @@ impl McpHost {
                 self.last_error = Some(err.to_string());
             }
         }
+    }
+
+    pub(crate) fn server_ended(&mut self) {
+        self.server = None;
+        self.mode = McpAccessMode::Off;
+        self.last_error = Some("The server stopped".to_owned());
     }
 
     pub(crate) fn stop(&mut self) {
@@ -1231,5 +1238,28 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_server_that_ends_by_itself_turns_off_and_says_so(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let indexed = Indexed::new(&[("note.txt", along(0, 1, 1.0))]);
+        let (handle, view) = indexed.open(cx, FolderLayout::Gallery);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.set_mcp_mode(McpAccessMode::ReadOnly, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read_entity(&view, |app, _| {
+            app.mcp_host().server.as_ref().unwrap().end_for_test();
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |app, _| {
+            assert_eq!(app.mcp_mode(), McpAccessMode::Off);
+            assert_eq!(app.mcp_port(), None);
+            assert!(app.mcp_host().last_error().is_some());
+        });
     }
 }

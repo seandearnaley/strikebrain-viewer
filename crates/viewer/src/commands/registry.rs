@@ -587,16 +587,6 @@ fn build_specs() -> Vec<CommandSpec> {
             &[],
         ),
         param_spec(
-            "workspace.open_paths",
-            "Open Workspace Paths…",
-            Cat::Workspace,
-            "Open folders or files in the workspace. MCP calls require paths within already-open folders unless permitted.",
-            &["add folder", "open file", "mount"],
-            InteractiveOnly,
-            HiddenInternal,
-            Some(params::json_schema_for::<PathsParam>),
-        ),
-        param_spec(
             "workspace.remove_folder_path",
             "Remove Specific Folder from Sidebar",
             Cat::Workspace,
@@ -1637,20 +1627,16 @@ fn build_specs() -> Vec<CommandSpec> {
             s.offline_capable = true;
             s
         },
-        {
-            let mut s = param_spec(
-                "search.find_similar",
-                "Find Similar Files",
-                Cat::Search,
-                "Cross-modal similarity retrieval seeded by positive/negative example files and optional text steering.",
-                &["similar", "more like this", "rocchio", "cross-modal"],
-                ReadOnly,
-                Visible,
-                Some(params::json_schema_for::<FindSimilarParam>),
-            );
-            s.offline_capable = true;
-            s
-        },
+        param_spec(
+            "search.find_similar",
+            "Find Similar Files",
+            Cat::Search,
+            "Cross-modal similarity retrieval seeded by positive/negative example files and optional text steering.",
+            &["similar", "more like this", "rocchio", "cross-modal"],
+            ReadOnly,
+            Visible,
+            Some(params::json_schema_for::<FindSimilarParam>),
+        ),
         {
             let mut s = param_spec(
                 "search.get_related",
@@ -2254,20 +2240,16 @@ fn build_specs() -> Vec<CommandSpec> {
             Visible,
             &[],
         ),
-        {
-            let mut s = param_spec(
-                "shortcuts.list",
-                "List Keyboard Shortcuts",
-                Cat::System,
-                "Return all effective keyboard shortcuts, default bindings, user overrides, and detected conflicts.",
-                &["keymap", "bindings", "hotkeys"],
-                ReadOnly,
-                HiddenInternal,
-                None,
-            );
-            s.offline_capable = true;
-            s
-        },
+        param_spec(
+            "shortcuts.list",
+            "List Keyboard Shortcuts",
+            Cat::System,
+            "Return all effective keyboard shortcuts, default bindings, user overrides, and detected conflicts.",
+            &["keymap", "bindings", "hotkeys"],
+            ReadOnly,
+            HiddenInternal,
+            None,
+        ),
         param_spec(
             "shortcuts.rebind",
             "Rebind or Unbind Keyboard Shortcut",
@@ -2288,20 +2270,16 @@ fn build_specs() -> Vec<CommandSpec> {
             Visible,
             Some(params::json_schema_for::<ResetShortcutParam>),
         ),
-        {
-            let mut s = param_spec(
-                "mcp.get_status",
-                "Get MCP Server Status",
-                Cat::System,
-                "Return MCP server status, transport mode, access policy tier, bound loopback port, and recent agent audit entries.",
-                &["mcp", "server", "agent", "audit"],
-                ReadOnly,
-                HiddenInternal,
-                None,
-            );
-            s.offline_capable = true;
-            s
-        },
+        param_spec(
+            "mcp.get_status",
+            "Get MCP Server Status",
+            Cat::System,
+            "Return MCP server status, transport mode, access policy tier, bound loopback port, and recent agent audit entries.",
+            &["mcp", "server", "agent", "audit"],
+            ReadOnly,
+            HiddenInternal,
+            None,
+        ),
         action_spec::<About>(
             "app.about",
             "About Strikebrain Viewer",

@@ -457,10 +457,8 @@ impl Explorer {
         } else {
             let mut bits = FixedBitSet::with_capacity(self.tree.node_count());
             let mut any = false;
-            for path in paths {
-                if let Some(id) = self.tree.find_abs(path)
-                    && id != NodeId::ROOT
-                {
+            for id in self.tree.find_all_abs(paths) {
+                if id != NodeId::ROOT {
                     bits.insert_range(self.tree.subtree(id));
                     any = true;
                 }

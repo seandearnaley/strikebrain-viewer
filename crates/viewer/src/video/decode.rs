@@ -9,6 +9,7 @@ pub(crate) use external::{ToolTimeout, ffmpeg_stamp};
 
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -55,6 +56,12 @@ const MAX_PACKETS_PER_SEEK: usize = 90;
 /// frames a second. A clip with more is sampled by seeking.
 const MAX_SEQUENTIAL_PACKETS: usize = 450;
 
+const MAX_TIMED_PACKETS: usize = 1024;
+const MAX_TIMED_BYTES: usize = 16 * 1024 * 1024;
+const TIMED_FRAMES: usize = 128;
+
+const FRAME_RATES: RangeInclusive<f32> = 1.0..=1000.0;
+
 /// Technical metadata extracted from a video container.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct VideoMetadata {
@@ -96,7 +103,7 @@ impl VideoMetadata {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
-                reason = "fps is verified in 1.0..=240.0 before rounding"
+                reason = "fps is verified in FRAME_RATES before rounding"
             )]
             Some(format!("{} fps", nearest as u32))
         } else {
@@ -216,10 +223,6 @@ pub(super) fn read_container_info(
         .or(audio_dur_ms)
         .unwrap_or(0);
 
-    let fps = track
-        .num_frames
-        .and_then(|frames| frame_rate(usize::try_from(frames).unwrap_or(usize::MAX), duration_ms));
-
     let mut title = None;
     if let Some(rev) = format.metadata().current() {
         for tag in rev
@@ -242,7 +245,7 @@ pub(super) fn read_container_info(
         width: u32::from(params.width.unwrap_or(0)),
         height: u32::from(params.height.unwrap_or(0)),
         duration_ms,
-        fps,
+        fps: None,
         codec: codec_label(params.codec).to_owned(),
         has_audio: format.default_track(TrackType::Audio).is_some(),
         title,
@@ -261,21 +264,65 @@ fn frame_rate(frames: usize, over_ms: u64) -> Option<f32> {
         return None;
     }
     let rate = (frames as f64 / (over_ms as f64 / 1000.0)) as f32;
-    (1.0..=240.0).contains(&rate).then_some(rate)
+    FRAME_RATES.contains(&rate).then_some(rate)
+}
+
+fn opening_frame_rate(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+    time_base: TimeBase,
+    cancel: &AtomicBool,
+) -> Option<f32> {
+    let mut shown_ms = Vec::new();
+    let mut bytes = 0;
+    let mut ended = false;
+    for _ in 0..MAX_TIMED_PACKETS {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Ok(Some(packet)) = format.next_packet() else {
+            ended = true;
+            break;
+        };
+        bytes += packet.data.len();
+        if packet.track_id == track_id {
+            shown_ms.push(time_to_ms(time_base.calc_time_saturating(packet.pts)));
+        }
+        if shown_ms.len() == TIMED_FRAMES || bytes > MAX_TIMED_BYTES {
+            break;
+        }
+    }
+    shown_ms.sort_unstable();
+    if !ended {
+        // Frames shown among the last of these may not have been read yet.
+        shown_ms.truncate(shown_ms.len() - shown_ms.len() / 8);
+    }
+    let over_ms = shown_ms.last()? - shown_ms.first()?;
+    frame_rate(shown_ms.len() - 1, over_ms)
 }
 
 pub(super) fn mp4_rotation_degrees(path: &Path) -> u16 {
+    mp4_picture(path).rotation
+}
+
+fn mp4_picture(path: &Path) -> Mp4Picture {
     let Ok(mut file) = open_video(path) else {
-        return 0;
+        return Mp4Picture::default();
     };
     let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return 0;
+        return Mp4Picture::default();
     };
     let mut boxes = Boxes {
         file: &mut file,
         left: MAX_BOXES,
     };
-    boxes.rotation(len).unwrap_or(0)
+    boxes.picture(len).unwrap_or_default()
+}
+
+#[derive(Default)]
+struct Mp4Picture {
+    rotation: u16,
+    frames: usize,
 }
 
 const MAX_BOXES: usize = 4096;
@@ -320,43 +367,46 @@ impl Boxes<'_> {
         Some(bytes)
     }
 
-    fn rotation(&mut self, end: u64) -> Option<u16> {
+    fn picture(&mut self, end: u64) -> Option<Mp4Picture> {
         let mut pos = 0;
         while let Some(found) = self.at(pos, end) {
             if &found.kind == b"moov"
-                && let Some(rotation) = self.movie_rotation(found.body, found.end)
+                && let Some(picture) = self.movie_picture(found.body, found.end)
             {
-                return Some(rotation);
+                return Some(picture);
             }
             pos = found.end;
         }
         None
     }
 
-    fn movie_rotation(&mut self, mut pos: u64, end: u64) -> Option<u16> {
+    fn movie_picture(&mut self, mut pos: u64, end: u64) -> Option<Mp4Picture> {
         while let Some(found) = self.at(pos, end) {
             if found.kind == BOX_TRACK
-                && let Some(rotation) = self.track_rotation(found.body, found.end)
+                && let Some(picture) = self.track_picture(found.body, found.end)
             {
-                return Some(rotation);
+                return Some(picture);
             }
             pos = found.end;
         }
         None
     }
 
-    fn track_rotation(&mut self, mut pos: u64, end: u64) -> Option<u16> {
+    fn track_picture(&mut self, mut pos: u64, end: u64) -> Option<Mp4Picture> {
         let mut rotation = None;
-        let mut is_video = false;
+        let mut frames = None;
         while let Some(found) = self.at(pos, end) {
             if &found.kind == b"tkhd" {
                 rotation = self.header_rotation(&found);
             } else if &found.kind == b"mdia" {
-                is_video = self.is_video(found.body, found.end);
+                frames = self.video_frames(found.body, found.end);
             }
             pos = found.end;
         }
-        rotation.filter(|_| is_video)
+        Some(Mp4Picture {
+            rotation: rotation?,
+            frames: frames?,
+        })
     }
 
     fn header_rotation(&mut self, header: &FoundBox) -> Option<u16> {
@@ -375,16 +425,22 @@ impl Boxes<'_> {
         Some(rotation_from_matrix(a, b, c, d))
     }
 
-    fn is_video(&mut self, mut pos: u64, end: u64) -> bool {
+    fn video_frames(&mut self, mut pos: u64, end: u64) -> Option<usize> {
+        let mut is_video = false;
+        let mut frames = 0;
         while let Some(found) = self.at(pos, end) {
-            if &found.kind == b"hdlr" {
-                return self
-                    .read::<12>()
-                    .is_some_and(|handler| handler.ends_with(b"vide"));
-            }
             pos = found.end;
+            match &found.kind {
+                b"minf" | b"stbl" => pos = found.body,
+                b"hdlr" => is_video |= self.read::<12>()?.ends_with(b"vide"),
+                b"stsz" | b"stz2" => {
+                    let [.., a, b, c, d] = self.read::<12>()?;
+                    frames = u32::from_be_bytes([a, b, c, d]) as usize;
+                }
+                _ => {}
+            }
         }
-        false
+        is_video.then_some(frames)
     }
 }
 
@@ -410,14 +466,17 @@ pub(super) fn apply_rotation(img: RgbImage, degrees: u16) -> RgbImage {
 }
 
 pub(crate) fn probe_video_metadata(path: &Path, cancel: &AtomicBool) -> Result<VideoMetadata> {
+    let picture = mp4_picture(path);
     let mut meta = if let Ok(mut format) = open_container(path, open_video(path)?)
-        && let Ok((meta, ..)) = read_container_info(format.as_mut())
+        && let Ok((mut meta, track_id, _, time_base)) = read_container_info(format.as_mut())
     {
+        meta.fps = frame_rate(picture.frames, meta.duration_ms)
+            .or_else(|| opening_frame_rate(format.as_mut(), track_id, time_base?, cancel));
         meta
     } else {
         external::Request::new(cancel, 0).probe(path)?
     };
-    meta.turn(mp4_rotation_degrees(path));
+    meta.turn(picture.rotation);
     Ok(meta)
 }
 
@@ -565,7 +624,7 @@ pub(super) fn soundtrack(
     }
     decode_video_soundtrack(path, cancel)
         .ok()
-        .filter(|track| track.playable_ms() > 0)
+        .filter(|track| track.streamed || track.playable_ms() > 0)
 }
 
 /// Returns true when sequential packet decoding would truncate a long or
@@ -2176,7 +2235,84 @@ mod tests {
     }
 
     #[test]
+    fn a_large_video_that_states_no_length_keeps_its_sound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut_short.mkv");
+        let pictures = [0, 500].map(|ms| (ms, solid_rgb(16, 16, [200, 40, 40])));
+        write_test_mkv(&path, &pictures, Some(&vec![900; 16_000])).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let length = bytes.windows(3).position(|at| at == [0x44, 0x89, 0x88]);
+        bytes[length.unwrap() + 3..][..8].fill(0);
+        std::fs::write(&path, bytes).unwrap();
+        let grown = File::options().write(true).open(&path).unwrap();
+        grown.set_len(crate::audio::AUDIO_FILE_LIMIT + 1).unwrap();
+        let never = AtomicBool::new(false);
+        let meta = probe_video_metadata(&path, &never).unwrap();
+        assert_eq!((meta.has_audio, meta.duration_ms), (true, 0));
+        let sound = soundtrack(&path, &meta, &never).expect("its sound");
+        assert!(sound.streamed);
+        assert_eq!(sound.metadata.sample_rate, 16_000);
+    }
+
+    #[test]
+    fn the_frame_rate_of_a_clip_is_known_before_it_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mkv");
+        let even = |n: u64| n * 1000 / 60;
+        let uneven = |n: u64| n / 2 * 50 + n % 2 * 10;
+        // Pictures in the order they decode: I P B B, a picture each 20 ms.
+        let reordered = |n: u64| {
+            20 * (n + [0, 2, 0, 0][usize::try_from(n % 4).unwrap()]) - 20 * u64::from(n % 4 > 1)
+        };
+        let picture = solid_rgb(16, 16, [200, 40, 40]);
+        let rate = |times: Vec<u64>| {
+            let frames: Vec<_> = times.into_iter().map(|ms| (ms, picture.clone())).collect();
+            write_test_mkv(&path, &frames, None).unwrap();
+            probe_video_metadata(&path, &AtomicBool::new(false))
+                .unwrap()
+                .fps
+        };
+        let near = |fps: Option<f32>, expected: f32| {
+            let fps = fps.expect("a rate");
+            assert!((fps - expected).abs() < 0.5, "{fps}, not {expected}");
+        };
+        near(rate((0..90).map(even).collect()), 60.0);
+        near(rate((0..91).map(uneven).collect()), 40.0);
+        near(rate((0..200).map(reordered).collect()), 50.0);
+        assert_eq!(rate(vec![0]), None);
+    }
+
+    #[test]
+    fn the_frame_rate_of_an_mp4_is_its_whole_clips_when_ffmpeg_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "testsrc2=size=96x64:rate=60:duration=4";
+        let slowing = "select='lt(t,2)+not(mod(n,2))'";
+        let encode = ["-c:v", "libx264", "-fps_mode", "vfr", "-vf"];
+        for (name, args, expected) in [
+            ("steady.mp4", &["null"][..], 60.0),
+            ("slowing.mov", &[slowing], 45.0),
+            (
+                "live.mp4",
+                &["null", "-movflags", "frag_keyframe+empty_moov"],
+                60.0,
+            ),
+        ] {
+            let path = dir.path().join(name);
+            if !generate(
+                &path,
+                &[&["-f", "lavfi", "-i", source][..], &encode, args].concat(),
+            ) {
+                return;
+            }
+            let meta = probe_video_metadata(&path, &AtomicBool::new(false)).unwrap();
+            let fps = meta.fps.expect(name);
+            assert!((fps - expected).abs() < 1.0, "{name}: {fps}");
+        }
+    }
+
+    #[test]
     fn a_frame_rate_is_of_the_part_that_was_read() {
+        assert_eq!(frame_rate(2_401, 10_000), Some(240.1), "slow motion");
         assert_eq!(frame_rate(450, 7_500), Some(60.0));
         assert_eq!(frame_rate(1, 7_500), None);
         assert_eq!(frame_rate(450, 0), None);

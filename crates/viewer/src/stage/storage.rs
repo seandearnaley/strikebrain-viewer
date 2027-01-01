@@ -48,7 +48,7 @@ use gpui_kit::{
 use self::charts::share_pct;
 use self::tables::{ExtRow, ExtSort, TopSort};
 use self::volume::VolumeInfo;
-use crate::explorer_panel::grouped;
+use crate::explorer_panel::{counted, grouped};
 use crate::search::graph::load_scope_centroids;
 use crate::search::slab::CentroidItem;
 use crate::stage::{Load, folder};
@@ -162,6 +162,11 @@ impl IndexedFiles {
         }
         Ok(files)
     }
+}
+
+/// Whether the indexed file at `path` is still there.
+fn is_left(path: &Path, deleted: &[PathBuf]) -> bool {
+    !deleted.iter().any(|gone| path.starts_with(gone)) && std::fs::symlink_metadata(path).is_ok()
 }
 
 fn bucket_of_path(report: Option<&StorageReport>, root: &Path, path: &Path) -> HiddenBucket {
@@ -436,6 +441,7 @@ impl StorageView {
     /// retaining completed reports in the LRU cache for instant return.
     pub(crate) fn on_hidden(&mut self, cx: &mut Context<Self>) {
         self.duplicates.stop_search();
+        self.duplicates.stop_thumbs_except(&[]);
         self.topics.stop_search();
         self.compare.stop_search();
         if self.scan_phase.is_scanning() {
@@ -1416,19 +1422,24 @@ impl StorageView {
         cx: &mut Context<Self>,
     ) {
         use crate::commands::params::StorageTabArg;
-        let next = match tab {
+        let tab = match tab {
             StorageTabArg::Charts => StorageTab::Charts,
             StorageTabArg::Extensions => StorageTab::Extensions,
             StorageTabArg::TopFiles => StorageTab::TopFiles,
             StorageTabArg::Duplicates => StorageTab::Duplicates,
             StorageTabArg::Compare => StorageTab::Compare,
         };
-        if self.tab != next {
-            self.tab = next;
-            self.focused_index = None;
-            self.load_tab(cx);
-            cx.notify();
+        self.show_tab(tab, cx);
+    }
+
+    fn show_tab(&mut self, tab: StorageTab, cx: &mut Context<Self>) {
+        if tab != StorageTab::Duplicates {
+            self.duplicates.stop_thumbs_except(&[]);
         }
+        self.tab = tab;
+        self.focused_index = None;
+        self.hovered_row = None;
+        cx.notify();
     }
 
     pub(crate) fn set_chart_from_arg(
@@ -1437,16 +1448,12 @@ impl StorageView {
         cx: &mut Context<Self>,
     ) {
         use crate::commands::params::StorageChartArg;
-        let next = match chart {
+        self.chart_mode = match chart {
             StorageChartArg::Treemap => ChartMode::Treemap,
             StorageChartArg::Pie => ChartMode::Pie,
             StorageChartArg::Bar => ChartMode::Bar,
         };
-        self.tab = StorageTab::Charts;
-        if self.chart_mode != next {
-            self.chart_mode = next;
-            cx.notify();
-        }
+        self.show_tab(StorageTab::Charts, cx);
     }
 
     fn sync_hover_to_focus(&mut self) {
@@ -1525,10 +1532,13 @@ impl StorageView {
         }
         if let Some(report) = self.report() {
             let node = report.node(self.selected);
-            let files = grouped(usize::try_from(node.files).unwrap_or(usize::MAX));
-            let folders = grouped(usize::try_from(node.folders).unwrap_or(usize::MAX));
+            let held = format!(
+                "{} · {}",
+                counted(node.files, "file"),
+                counted(node.folders, "folder")
+            );
             if let Some(delete_activity) = &self.last_delete_activity {
-                return format!("{files} files · {folders} folders · {delete_activity}");
+                return format!("{held} · {delete_activity}");
             }
             if self.scan_phase.is_scanning() {
                 let verb = if self.scan_phase == ScanPhase::Refreshing {
@@ -1543,9 +1553,9 @@ impl StorageView {
                 } else {
                     scanning_label(seen, self.live_progress.size.get(self.metric))
                 };
-                return format!("{files} files · {folders} folders · {verb}");
+                return format!("{held} · {verb}");
             }
-            return format!("{files} files · {folders} folders");
+            return held;
         }
         "Storage".into()
     }
@@ -1966,16 +1976,14 @@ impl StorageView {
             .xsmall()
             .selected_index(tab_ix)
             .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.tab = match *ix {
+                let tab = match *ix {
                     1 => StorageTab::Extensions,
                     2 => StorageTab::TopFiles,
                     3 => StorageTab::Duplicates,
                     4 => StorageTab::Compare,
                     _ => StorageTab::Charts,
                 };
-                this.focused_index = None;
-                this.hovered_row = None;
-                cx.notify();
+                this.show_tab(tab, cx);
             }))
             .child(Tab::new().label("Charts"))
             .child(Tab::new().label("Extensions"))
@@ -2405,18 +2413,13 @@ impl StorageView {
                 format!(".{}", row.ext)
             };
             let bytes = row.size.get(self.metric);
-            let files = grouped(usize::try_from(row.files).unwrap_or(usize::MAX));
             (
-                format!("{ext} · {files} files"),
+                format!("{ext} · {}", counted(row.files, "file")),
                 format_size(bytes),
                 format!("{:.1}%", share_pct(bytes, total)),
             )
         } else {
-            let count = if rows.len() == 1 {
-                "1 extension".to_owned()
-            } else {
-                format!("{} extensions", grouped(rows.len()))
-            };
+            let count = counted(rows.len() as u64, "extension");
             let label = if self.selected == StorageId::ROOT {
                 count
             } else {
@@ -3192,11 +3195,13 @@ fn same_node(from: &StorageReport, id: StorageId, to: &StorageReport) -> Option<
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt as _;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AnyWindowHandle, ElementId, TestAppContext};
 
     use super::*;
     use crate::AppView;
+    use crate::commands::params::{StorageChartArg, StorageTabArg};
     use crate::explorer_panel::IndexEvent;
     use crate::testing::{Indexed, along, click_row, node_at};
 
@@ -3214,7 +3219,8 @@ mod tests {
 
         pub(super) fn open_on(cx: &mut TestAppContext, files: Indexed) -> Self {
             let (handle, view) = files.open(cx, FolderLayout::Storage);
-            let storage = cx.read_entity(&view, |v, cx| v.stage().read(cx).storage().clone());
+            let storage =
+                cx.read_entity(&view, |v, cx| v.stage_entity().read(cx).storage().clone());
             Self {
                 files,
                 handle,
@@ -3344,6 +3350,49 @@ mod tests {
             ("notes/b.txt", along(0, 1, 0.99)),
             ("songs/c.txt", along(2, 3, 1.0)),
         ]
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_asked_for_by_command_opens_as_a_click_opens_it(cx: &mut TestAppContext) {
+        type Show = fn(&mut StorageView, &mut Context<StorageView>);
+        let commands: [(Show, StorageTab); 2] = [
+            (
+                |storage, cx| storage.set_chart_from_arg(StorageChartArg::Treemap, cx),
+                StorageTab::Charts,
+            ),
+            (
+                |storage, cx| storage.set_tab_from_arg(StorageTabArg::TopFiles, cx),
+                StorageTab::TopFiles,
+            ),
+        ];
+        let dashboard = Dashboard::open(cx, &text_files());
+        for (show, expected) in commands {
+            dashboard.click_tab(cx, 1);
+            let mut drawn_again = cx.notifications(&dashboard.storage);
+            dashboard.update(cx, |storage, cx| {
+                assert_eq!(storage.tab, StorageTab::Extensions);
+                storage.focused_index = Some(0);
+                storage.hovered_row = Some(0);
+                show(storage, cx);
+                assert_eq!(storage.tab, expected);
+                assert_eq!((storage.focused_index, storage.hovered_row), (None, None));
+            });
+            assert!(drawn_again.next().now_or_never().is_some(), "{expected:?}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn one_file_and_one_folder_are_counted_in_the_singular(cx: &mut TestAppContext) {
+        let dashboard = Dashboard::open(cx, &[("notes/a.txt", along(0, 1, 1.0))]);
+        let count = |cx: &mut TestAppContext| {
+            dashboard.settle(cx);
+            dashboard.update(cx, |storage, _| storage.toolbar_count())
+        };
+        assert_eq!(count(cx), "1 file · 1 folder");
+        std::fs::write(dashboard.files.root.join("notes/b.txt"), "b").unwrap();
+        dashboard.update(cx, |storage, cx| storage.rescan_all_for_mutation(1, cx));
+        cx.run_until_parked();
+        assert_eq!(count(cx), "2 files · 1 folder");
     }
 
     #[gpui_kit::test]
@@ -3942,7 +3991,7 @@ mod tests {
             ..crate::Session::default()
         };
         let (handle, view) = crate::testing::open_app(cx, files.root.clone(), session);
-        let storage = cx.read_entity(&view, |v, cx| v.stage().read(cx).storage().clone());
+        let storage = cx.read_entity(&view, |v, cx| v.stage_entity().read(cx).storage().clone());
         let root_row = cx.read_entity(&view, |v, cx| {
             v.state().read(cx).explorer().unwrap().rows()[0].index()
         });

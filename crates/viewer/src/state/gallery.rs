@@ -351,24 +351,9 @@ impl AppState {
     /// Activates a pinned Smart View by `id`, switching to Stage Search and
     /// restoring its query text, `+`/`−` seeds, kind, scope, mode, and sensitivity.
     pub fn open_smart_view(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(view) = self.smart_views.iter().find(|v| v.id == id).cloned() else {
-            return;
-        };
-        if self.presenting {
-            self.presenting = false;
+        if let Some(view) = self.smart_views.iter().find(|v| v.id == id).cloned() {
+            self.open_search_with_view(view, cx);
         }
-        self.clear_follow();
-        self.clear_compare_silently();
-        self.forget_pending_jump();
-        self.search_recipe = SearchRecipe {
-            order: self.search_recipe.order,
-            ..SearchRecipe::from(&view)
-        };
-        self.pending_smart_view = Some(view);
-        self.view = StageView::Search;
-        self.record(Record::Add);
-        cx.emit(StateEvent::SmartViewRequested);
-        cx.notify();
     }
 
     pub(crate) fn take_pending_smart_view(&mut self) -> Option<crate::persist::SavedSmartView> {
@@ -774,8 +759,6 @@ impl AppState {
         true
     }
 
-    /// Moves tile focus by `motion` in a grid `columns` tiles wide; returns
-    /// the focused tile's place in the gallery.
     pub(crate) fn gallery_order_live(&self) -> Option<Vec<HeldNode>> {
         let order = self.gallery_order.as_ref()?;
         let explorer = self.explorer.as_ref()?;
@@ -796,6 +779,8 @@ impl AppState {
         Some(live)
     }
 
+    /// Moves tile focus by `motion` in a grid `columns` tiles wide; returns
+    /// the focused tile's place in the gallery.
     pub(crate) fn move_tile(
         &mut self,
         motion: TileMotion,

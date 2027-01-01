@@ -431,15 +431,34 @@ impl ImageText {
 
     #[must_use]
     pub fn nearest_pos(&self, x: f32, y: f32) -> Option<TextPos> {
-        if self.lines.is_empty() {
-            return None;
-        }
+        let beside = |rect: &NormRect| distance_to_span(x, rect.left, rect.right());
+        let away = |rect: &NormRect| distance_to_span(y, rect.top, rect.bottom());
+        let level = |rect: &NormRect| away(rect) <= rect.height;
+        let rects = || self.lines.iter().map(|line| line.rect);
+        let level_rects = rects().filter(level);
+        let closest = level_rects
+            .map(|rect| beside(&rect))
+            .fold(f32::INFINITY, f32::min);
+        let column: Vec<_> = rects()
+            .filter(|r| level(r) && beside(r) <= closest)
+            .collect();
+        let in_column = |rect: &NormRect| {
+            let shares = |of: &NormRect| rect.left <= of.right() && of.left <= rect.right();
+            level(rect) && column.iter().all(shares)
+        };
+        // A line level with the point goes by height alone, in its own column.
+        let rank = |rect: &NormRect| {
+            if in_column(rect) {
+                (0, away(rect), beside(rect))
+            } else {
+                (1, away(rect) * 4.0 + beside(rect), 0.0)
+            }
+        };
         let (line_ix, line) = self.lines.iter().enumerate().min_by(|(_, a), (_, b)| {
-            let vert_a = distance_to_span(y, a.rect.top, a.rect.bottom());
-            let vert_b = distance_to_span(y, b.rect.top, b.rect.bottom());
-            let horiz_a = distance_to_span(x, a.rect.left, a.rect.right());
-            let horiz_b = distance_to_span(x, b.rect.left, b.rect.right());
-            (vert_a * 4.0 + horiz_a).total_cmp(&(vert_b * 4.0 + horiz_b))
+            let (a, b) = (rank(&a.rect), rank(&b.rect));
+            (a.0.cmp(&b.0))
+                .then(a.1.total_cmp(&b.1))
+                .then(a.2.total_cmp(&b.2))
         })?;
         Some(TextPos {
             line: line_ix,
@@ -448,31 +467,22 @@ impl ImageText {
     }
 
     #[must_use]
-    pub fn word_selection(&self, pos: TextPos) -> Option<TextSelection> {
-        let line = self.lines.get(pos.line)?;
+    pub fn word_selection(&self, line_ix: usize, x: f32) -> Option<TextSelection> {
+        let line = self.lines.get(line_ix)?;
         if line.words.is_empty() {
-            return self.line_selection(pos.line);
+            return self.line_selection(line_ix);
         }
-        let word = line
-            .words
-            .iter()
-            .find(|w| pos.char_ix >= w.start && pos.char_ix <= w.end)
-            .or_else(|| {
-                line.words.iter().min_by_key(|w| {
-                    if pos.char_ix < w.start {
-                        w.start - pos.char_ix
-                    } else {
-                        pos.char_ix.saturating_sub(w.end)
-                    }
-                })
-            })?;
+        let word = line.words.iter().min_by(|a, b| {
+            let away = |word: &OcrWord| distance_to_span(x, word.rect.left, word.rect.right());
+            away(a).total_cmp(&away(b))
+        })?;
         Some(TextSelection {
             anchor: TextPos {
-                line: pos.line,
+                line: line_ix,
                 char_ix: word.start,
             },
             focus: TextPos {
-                line: pos.line,
+                line: line_ix,
                 char_ix: word.end,
             },
         })
@@ -1156,7 +1166,7 @@ mod tests {
         let text = sample_text();
         let hit = text.hit_test(0.18, 0.14, 0.01, 0.01).unwrap();
         assert_eq!(hit.line, 0);
-        let word = text.word_selection(hit).unwrap();
+        let word = text.word_selection(hit.line, 0.18).unwrap();
         assert_eq!(text.extract_text(word), "Hello");
 
         let full_line = text.line_selection(1).unwrap();
@@ -1180,6 +1190,59 @@ mod tests {
 
         let all = text.all_selection().unwrap();
         assert_eq!(text.extract_text(all), "Hello world\nSecond line!");
+    }
+
+    #[test]
+    fn a_point_past_the_end_of_a_line_is_on_that_line() {
+        let line = |word: &str, top: f32, right: f32| {
+            let rect = NormRect::from_bounds(0.10, top, right, top + 0.05);
+            OcrLine::from_words(vec![(word.into(), rect)]).unwrap()
+        };
+        let text = ImageText::new(vec![line("Short", 0.10, 0.30), line("Across", 0.17, 0.95)]);
+        let end_of = |line, char_ix| Some(TextPos { line, char_ix });
+        assert_eq!(text.nearest_pos(0.95, 0.12), end_of(0, 5));
+        assert_eq!(text.nearest_pos(0.95, 0.15), end_of(0, 5));
+        assert_eq!(text.nearest_pos(0.95, 0.169), end_of(1, 6));
+    }
+
+    #[test]
+    fn a_point_beside_or_between_lines_stays_in_their_column() {
+        let line = |text: &str, left: f32, right: f32, top: f32| {
+            let rect = NormRect::from_bounds(left, top, right, top + 0.05);
+            OcrLine::from_words(vec![(text.into(), rect)]).unwrap()
+        };
+        let apart = || vec![line("Hello", 0.1, 0.3, 0.1), line("Send", 0.8, 0.95, 0.9)];
+        let columns = || {
+            vec![
+                line("left 1", 0.1, 0.45, 0.1),
+                line("left 2", 0.1, 0.45, 0.2),
+                line("right 1", 0.55, 0.9, 0.13),
+                line("right 2", 0.55, 0.9, 0.23),
+            ]
+        };
+        let headed = || {
+            let mut lines = vec![line("Heading", 0.1, 0.9, 0.04)];
+            lines.extend(columns());
+            lines
+        };
+        for (lines, x, y, nearest) in [
+            (apart(), 0.9, 0.12, "Hello"),
+            (apart(), 0.9, 0.16, "Hello"),
+            (columns(), 0.3, 0.16, "left 1"),
+            (columns(), 0.3, 0.19, "left 2"),
+            (columns(), 0.7, 0.19, "right 1"),
+            (columns(), 0.7, 0.22, "right 2"),
+            (columns(), 0.05, 0.122, "left 1"),
+            (columns(), 0.05, 0.16, "left 1"),
+            (columns(), 0.95, 0.22, "right 2"),
+            (columns(), 0.3, 0.5, "left 2"),
+            (headed(), 0.7, 0.105, "Heading"),
+            (headed(), 0.7, 0.125, "right 1"),
+        ] {
+            let text = ImageText::new(lines);
+            let line = text.nearest_pos(x, y).unwrap().line;
+            assert_eq!(text.lines[line].text, nearest, "at {x}, {y}");
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1330,11 +1393,11 @@ mod tests {
         let text = ImageText::new(vec![line]);
 
         let second_hit = text.hit_test(0.25, 0.25, 0.01, 0.01).unwrap();
-        let second_word = text.word_selection(second_hit).unwrap();
+        let second_word = text.word_selection(second_hit.line, 0.25).unwrap();
         assert_eq!(text.extract_text(second_word), "עולם");
 
         let first_hit = text.hit_test(0.75, 0.25, 0.01, 0.01).unwrap();
-        let first_word = text.word_selection(first_hit).unwrap();
+        let first_word = text.word_selection(first_hit.line, 0.75).unwrap();
         assert_eq!(text.extract_text(first_word), "שלום");
 
         let start = text.hit_test(0.89, 0.25, 0.01, 0.01).unwrap();

@@ -336,7 +336,7 @@ mod tests {
             }
             let (handle, view) = open_app(cx, root.join("open"), Session::default());
             let (app, stage) = cx.read_entity(&view, |view, _| {
-                (view.state().clone(), view.stage().clone())
+                (view.state().clone(), view.stage_entity().clone())
             });
             let open = |path: &Path, cx: &mut TestAppContext| {
                 let node = node_at(cx, &view, path);

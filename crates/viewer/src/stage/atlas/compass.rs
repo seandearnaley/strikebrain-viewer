@@ -282,14 +282,10 @@ impl AtlasView {
         cx: &mut Context<Self>,
     ) {
         self.compass.active_preset = None;
-        self.compass.pinned_vectors = [None, None, None, None];
-        let values = [
-            x_neg,
-            x_pos,
-            y_neg.unwrap_or("minimal"),
-            y_pos.unwrap_or("detailed"),
-        ];
-        for (ix, val) in values.into_iter().enumerate() {
+        let given = [Some(x_neg), Some(x_pos), y_neg, y_pos];
+        for (ix, val) in given.into_iter().enumerate() {
+            let Some(val) = val else { continue };
+            self.compass.pinned_vectors[ix] = None;
             self.compass.labels[ix] = val.to_owned().into();
             self.compass.inputs[ix].update(cx, |input, cx| {
                 input.set_value(val.to_owned(), window, cx);

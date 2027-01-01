@@ -82,6 +82,26 @@ fn terms_lowercase_like_names() {
 }
 
 #[test]
+fn an_accented_letter_matches_in_either_form() {
+    for (composed, decomposed) in [
+        ("Ren\u{c9}", "Rene\u{301}"),
+        ("\u{ac01}", "\u{1100}\u{1161}\u{11a8}"),
+    ] {
+        let names = [format!("{composed}.txt"), format!("{decomposed}.md")];
+        let paths = [&*names[0], &*names[1], "other"];
+        for term in [composed, decomposed] {
+            let (tree, kept) = run(&paths, term, KindFilter::All);
+            assert_eq!(visible(&tree, &kept).len(), 2, "{term:?}");
+            let (tree, kept) = run(&paths, &format!("-{term}"), KindFilter::All);
+            assert_eq!(visible(&tree, &kept), ["other"], "{term:?}");
+            let query = Query::parse(term);
+            assert!(names.iter().all(|name| query.matches(name)), "{term:?}");
+            assert!(query.matches_names(&names), "{term:?}");
+        }
+    }
+}
+
+#[test]
 fn an_inactive_filter_shows_everything_and_opens_nothing() {
     let (tree, visibility) = run(&["a/b.txt", "empty/"], " ", KindFilter::All);
     assert!(!visibility.is_active());

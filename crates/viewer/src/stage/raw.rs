@@ -498,7 +498,16 @@ fn turned(jpeg: &[u8], turn: Orientation) -> Vec<u8> {
     let mut exif =
         *b"\xFF\xE1\0\x22Exif\0\0MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\0\0\0\0\0\0\0";
     exif[29] = turn.to_exif();
-    [&jpeg[..2], &exif, &jpeg[2..]].concat()
+    let mut after_its_own_exif = 2;
+    while let Some(JpegSegment::Other(len)) =
+        jpeg.get(after_its_own_exif..).and_then(JpegSegment::of)
+        && let Ok(len) = usize::try_from(len)
+        && after_its_own_exif + len <= jpeg.len()
+    {
+        after_its_own_exif += len;
+    }
+    let (before, rest) = jpeg.split_at(after_its_own_exif);
+    [before, &exif, rest].concat()
 }
 
 fn big_u32(bytes: &[u8]) -> Option<u32> {
@@ -686,6 +695,14 @@ mod tests {
         let upright = turned(&red_then_blue(160, 80), Orientation::NoTransforms);
         let (size, picture) = shown(&nikon(&upright, &red_then_blue(32, 16)));
         assert_eq!((size, picture.dimensions()), ((160, 80), (160, 80)));
+    }
+
+    #[test]
+    fn a_preview_whose_own_exif_names_no_turn_is_turned() {
+        let mut preview = turned(&red_then_blue(160, 80), Orientation::NoTransforms);
+        let orientation = preview.windows(2).position(|tag| tag == [0x01, 0x12]);
+        preview[orientation.unwrap() + 1] = 0x31;
+        assert_turned_right(&nikon(&preview, &red_then_blue(32, 16)), (80, 160));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    InteractiveElement as _, IntoElement, Keystroke, Modifiers, ParentElement as _, Render, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
     UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
@@ -49,6 +49,8 @@ struct ShortcutsDialogView {
     all_rows: Vec<EffectiveShortcut>,
     filtered_rows: Vec<usize>,
     recording: Option<RecordingState>,
+    recorder_subs: Vec<Subscription>,
+    error: Option<String>,
     on_changed: OnChangedFn,
     _sub: Subscription,
 }
@@ -80,6 +82,8 @@ impl ShortcutsDialogView {
             all_rows,
             filtered_rows: Vec::new(),
             recording: None,
+            recorder_subs: Vec::new(),
+            error: None,
             on_changed,
             _sub: sub,
         };
@@ -146,39 +150,68 @@ impl ShortcutsDialogView {
             conflicts: Vec::new(),
             error: None,
         });
+        self.error = None;
+        let view = cx.weak_entity();
+        self.recorder_subs = vec![
+            cx.intercept_keystrokes(move |event, window, cx| {
+                let taken =
+                    view.update(cx, |this, cx| this.record_key(&event.keystroke, window, cx));
+                if taken.unwrap_or(false) {
+                    cx.stop_propagation();
+                }
+            }),
+            cx.on_focus_out(&self.recorder_focus, window, |this, _, _, cx| {
+                this.end_recording();
+                cx.notify();
+            }),
+        ];
         window.focus(&self.recorder_focus, cx);
         cx.notify();
     }
 
-    fn cancel_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn end_recording(&mut self) {
         self.recording = None;
+        self.recorder_subs.clear();
+    }
+
+    fn cancel_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_recording();
         self.search_input
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
-    fn on_record_key_down(
+    fn record_key(
         &mut self,
-        event: &KeyDownEvent,
+        keystroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        if !self.recorder_focus.is_focused(window) {
+            return false;
+        }
         let Some(rec) = self.recording.as_mut() else {
-            return;
+            return false;
         };
-        cx.stop_propagation();
-        let key = event.keystroke.key.as_str();
+        let key = keystroke.key.as_str();
         if matches!(
             key,
             "control" | "shift" | "alt" | "platform" | "function" | "super" | "meta" | "cmd"
         ) {
-            return;
+            return true;
         }
-        if key == "escape" && !event.keystroke.modifiers.modified() {
+        if key == "escape" && !keystroke.modifiers.modified() {
             self.cancel_recording(window, cx);
-            return;
+            return true;
         }
-        let unparsed = event.keystroke.unparse(cx.platform_info().os);
+        let without_shift = Modifiers {
+            shift: false,
+            ..keystroke.modifiers
+        };
+        if key == "tab" && !without_shift.modified() && !rec.strokes.is_empty() {
+            return false;
+        }
+        let unparsed = keystroke.unparse(cx.platform_info().os);
         if rec.strokes.len() >= 2 {
             rec.strokes.clear();
         }
@@ -198,6 +231,7 @@ impl ShortcutsDialogView {
             }
         }
         cx.notify();
+        true
     }
 
     fn commit_recording(
@@ -221,13 +255,10 @@ impl ShortcutsDialogView {
             cx,
         ) {
             Ok(_) => {
-                self.recording = None;
-                self.reload_rows(cx);
-                (self.on_changed)(cx);
-                self.search_input
-                    .update(cx, |input, cx| input.focus(window, cx));
-                cx.notify();
+                self.cancel_recording(window, cx);
+                self.show_change(Ok(()), cx);
             }
+            Err(err @ RebindError::NotSaved(_)) => self.show_change(Err(err), cx),
             Err(RebindError::Conflicts(conflicts)) => {
                 if let Some(active) = self.recording.as_mut() {
                     active.conflicts = conflicts;
@@ -245,18 +276,22 @@ impl ShortcutsDialogView {
     }
 
     fn unbind_command(&mut self, command_id: &str, context: Option<&str>, cx: &mut Context<Self>) {
-        if KeymapState::rebind_global(command_id, None, context, true, cx).is_ok() {
-            self.reload_rows(cx);
-            (self.on_changed)(cx);
-            cx.notify();
-        }
+        let unbound = KeymapState::rebind_global(command_id, None, context, true, cx);
+        self.show_change(unbound.map(|_| ()), cx);
     }
 
     fn reset_command(&mut self, command_id: Option<&str>, cx: &mut Context<Self>) {
-        KeymapState::reset_global(command_id, cx);
-        self.recording = None;
-        self.reload_rows(cx);
-        (self.on_changed)(cx);
+        self.end_recording();
+        let reset = KeymapState::reset_global(command_id, cx);
+        self.show_change(reset, cx);
+    }
+
+    fn show_change(&mut self, changed: Result<(), RebindError>, cx: &mut Context<Self>) {
+        self.error = changed.err().map(|err| err.to_string());
+        if self.error.is_none() {
+            self.reload_rows(cx);
+            (self.on_changed)(cx);
+        }
         cx.notify();
     }
 
@@ -299,7 +334,6 @@ impl ShortcutsDialogView {
             .id("shortcut-recorder")
             .test_support()
             .track_focus(&self.recorder_focus)
-            .on_key_down(cx.listener(Self::on_record_key_down))
             .w_full()
             .p_2p5()
             .gap_2()
@@ -515,6 +549,7 @@ impl ShortcutsDialogView {
 impl Render for ShortcutsDialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted_fg = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
         let body_height = (window.viewport_size().height - px(220.)).clamp(px(320.), px(480.));
         let count = self.filtered_rows.len();
         let total = self.all_rows.len();
@@ -553,6 +588,16 @@ impl Render for ShortcutsDialogView {
                     ),
             )
             .children(recorder)
+            .when_some(self.error.clone(), |col, err| {
+                col.child(
+                    div()
+                        .id("shortcuts-error")
+                        .test_support()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(err),
+                )
+            })
             .child(
                 div()
                     .id("shortcuts-list-wrap")

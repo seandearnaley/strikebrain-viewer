@@ -99,6 +99,24 @@ With a model installed and automatic indexing on, adding a folder prepares its f
 
 **Show Diagnostic Log** there reveals `content-search/diagnostics/search.jsonl` in the app's local data folder. It records worker starts and exits, file paths and errors, elapsed times, long-document progress, result-ranking timings, and why the GPU was not used when the CPU takes over. It keeps the current and previous log, up to 4 MiB each. Logging is local. If you share a log, it contains names and paths from your library.
 
+### From a terminal
+
+`strikebrain-viewer search [OPTIONS] <QUERY>...` searches the folders the app has already indexed and prints JSON. It never changes your files, the app's state or the index.
+
+| Option | Does |
+| --- | --- |
+| `--folder <PATH>` | Searches this folder; repeat it for more. Without it, the folders open in the app |
+| `--kind <KIND>` | `all` (the default), `image`, `audio`, `video` or `text` |
+| `--mode <MODE>` | `hybrid` (the default), `semantic` or `exact` |
+| `--sensitivity <LEVEL>` | `broad`, `balanced` (the default) or `strict` |
+| `--limit <N>` | 1 to 200 results; 20 by default |
+
+| Exit code | Means |
+| --- | --- |
+| 0 | The search ran, even if it found nothing |
+| 1 | The search could not run, such as for an unknown option or no query; the error is on stderr, and there is no JSON |
+| 2 | No folder searched has an index, or `--mode semantic` could not use the model; the JSON says why |
+
 ## Discover
 
 These need the local model and an indexed folder.
@@ -155,7 +173,7 @@ Audio files can be up to 256 MiB and videos (including their soundtracks) up to 
 
 **PDFs** show their pages in one column, with the page's number under them, and their first page as the thumbnail. In a presentation, ↑ and ↓ turn the pages. Links to pages, to the web and to local files work. The app does not search or select a PDF's text, fill in forms, or open a PDF that needs a password.
 
-PDFs, tables, HEIC, AVIF and camera RAW are newer than version 0.11.0.
+PDFs, tables, HEIC, AVIF and camera RAW need version 0.12 or later.
 
 ## Keys
 
@@ -217,6 +235,6 @@ In the player, **L** loops and **M** mutes. In Storage, Backspace or ⌘↑ (Alt
 
 ## Where the app keeps its data
 
-The app remembers your folders and what was open and checked in them, the filter, sort and scroll, the file or view on the stage, and the window. On macOS that is in `~/Library/Application Support/ai.brainstrike.viewer/state.json`; elsewhere it is in the system's folder for application settings. Set `STRIKEBRAIN_VIEWER_STATE=<file>` to keep a trial run's state apart from yours.
+The app remembers your folders and what was open and checked in them, the filter, sort and scroll, the file or view on the stage, and the window. On macOS that is in `~/Library/Application Support/ai.brainstrike.viewer/state.json`; elsewhere it is in the system's folder for application settings. Set `STRIKEBRAIN_VIEWER_STATE=<file>` to keep a trial run's state apart from yours: its shortcuts, command history, MCP instance file, search index and thumbnails then sit beside that file.
 
-The search index and the models stay in the app's local data folder. Index Settings shows them and can remove them. Custom keyboard shortcuts live beside `state.json` in `keymap.json` (`STRIKEBRAIN_VIEWER_KEYMAP=<file>`), command palette frecency lives in `command-frecency.json`, and an active local MCP server writes its ephemeral `0o600` loopback port and token to `mcp-instance.json` (`STRIKEBRAIN_VIEWER_MCP` and `STRIKEBRAIN_VIEWER_MCP_INSTANCE` override policy and path).
+The search index and the models stay in the app's local data folder. Index Settings shows them and can remove them. Custom keyboard shortcuts live beside `state.json` in `keymap.json` (`STRIKEBRAIN_VIEWER_KEYMAP=<file>`), command palette frecency lives in `command-frecency.json`, and an active local MCP server writes its ephemeral `0o600` loopback port and token to `mcp-instance.json` (`STRIKEBRAIN_VIEWER_MCP` and `STRIKEBRAIN_VIEWER_MCP_INSTANCE` override policy and path; a policy set that way lasts for that run and is not saved).

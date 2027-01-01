@@ -165,6 +165,11 @@ impl Thumbs {
         self.cache.budget()
     }
 
+    /// More tiles than this never fit the budget together in a box of `fit`.
+    pub(crate) fn most_affordable(&self, fit: (u32, u32)) -> usize {
+        self.budget() / most_bytes(fit) + self.cache.len()
+    }
+
     /// How many of the first of `paths` have content that fits the budget
     /// together. Reading for more tiles than that would push out one on
     /// screen, which would be read again, and so on without end. Content not

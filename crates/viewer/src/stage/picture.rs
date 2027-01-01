@@ -2,11 +2,12 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::ensure;
-use gpui_kit::{DevicePixels, ImageCacheError, RenderImage, Size, SvgRenderer};
+use anyhow::{Context as _, ensure};
+use gpui_kit::{DevicePixels, ImageCacheError, RenderImage, Size, SvgRenderer, size};
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::error::{DecodingError, ImageFormatHint, LimitError, LimitErrorKind};
+use image::metadata::Orientation;
 use image::{
     AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageError, ImageFormat, ImageReader,
     ImageResult, Limits, Rgba, RgbaImage,
@@ -14,6 +15,7 @@ use image::{
 use roxmltree::{Document, ParsingOptions};
 
 use super::color::SrgbConverter;
+use super::gallery::disk_cache::{fit_dimensions, resize_bgra};
 use super::{heif, load::read_whole_picture};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -30,22 +32,42 @@ const PIXELS_GPUI_DRAWS_TO_ONE_OF_AN_SVG: i32 = 2;
 
 const LARGEST_SVG_GPUI_DRAWS: i32 = 8191;
 
+const LARGEST_TEXTURE_GPUI_DRAWS: u32 = 16_384;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Picture {
     pub(crate) image: Arc<RenderImage>,
     pub(crate) vector: bool,
+    size: Size<DevicePixels>,
 }
 
 pub(crate) type Decoded = Result<Picture, ImageCacheError>;
 
 impl Picture {
-    pub(crate) fn size(&self) -> Size<DevicePixels> {
-        let drawn = self.image.size(0);
-        if self.vector {
-            drawn.map(|side| DevicePixels((side.0 / PIXELS_GPUI_DRAWS_TO_ONE_OF_AN_SVG).max(1)))
-        } else {
-            drawn
+    fn from_frames(frames: Vec<Frame>) -> anyhow::Result<Self> {
+        let first = frames.first().context("The picture has no frames")?;
+        let (width, height) = first.buffer().dimensions();
+        let drawn: Option<Vec<Frame>> = frames.into_iter().map(within_a_texture).collect();
+        let drawn = drawn.context("The picture could not be made smaller")?;
+        Ok(Self {
+            image: Arc::new(RenderImage::new(drawn)),
+            vector: false,
+            size: size(width.into(), height.into()),
+        })
+    }
+
+    fn from_svg(image: Arc<RenderImage>) -> Self {
+        let in_the_file =
+            |side: DevicePixels| DevicePixels((side.0 / PIXELS_GPUI_DRAWS_TO_ONE_OF_AN_SVG).max(1));
+        Self {
+            size: image.size(0).map(in_the_file),
+            image,
+            vector: true,
         }
+    }
+
+    pub(crate) const fn size(&self) -> Size<DevicePixels> {
+        self.size
     }
 
     pub(crate) fn is_drawn_at_its_own_scale(&self) -> bool {
@@ -69,28 +91,33 @@ pub(crate) fn read(path: &Path, svg: &SvgRenderer) -> Decoded {
 pub(crate) fn decode(bytes: &[u8], svg: &SvgRenderer) -> Decoded {
     if heif::is_heif(bytes) {
         let still = Frame::new(bgra(heif::decode(bytes, STAGE_PIXEL_BYTES)?));
-        return Ok(Picture {
-            image: Arc::new(RenderImage::new(vec![still])),
-            vector: false,
-        });
+        return Ok(Picture::from_frames(vec![still])?);
     }
     let Ok(format) = image::guess_format(bytes) else {
         check_svg(bytes)?;
-        return Ok(Picture {
-            image: svg.render_single_frame(bytes, 1.)?,
-            vector: true,
-        });
+        return Ok(Picture::from_svg(svg.render_single_frame(bytes, 1.)?));
     };
-    let image = if let Some(frames) = animated(bytes, format, STAGE_PIXEL_BYTES)? {
-        Arc::new(RenderImage::new(frames))
+    let frames = if let Some(frames) = animated(bytes, format, STAGE_PIXEL_BYTES)? {
+        frames
     } else {
         let image = decode_stage_still(bytes, format, STAGE_PIXEL_BYTES)?;
-        Arc::new(RenderImage::new(vec![Frame::new(dynamic_to_bgra(image))]))
+        vec![Frame::new(dynamic_to_bgra(image))]
     };
-    Ok(Picture {
-        image,
-        vector: false,
-    })
+    Ok(Picture::from_frames(frames)?)
+}
+
+fn within_a_texture(frame: Frame) -> Option<Frame> {
+    let (width, height) = frame.buffer().dimensions();
+    if width.max(height) <= LARGEST_TEXTURE_GPUI_DRAWS {
+        return Some(frame);
+    }
+    let largest = (LARGEST_TEXTURE_GPUI_DRAWS, LARGEST_TEXTURE_GPUI_DRAWS);
+    let (drawn_width, drawn_height) = fit_dimensions(width, height, largest);
+    let delay = frame.delay();
+    let pixels = frame.into_buffer().into_raw();
+    let pixels = resize_bgra(width, height, pixels, drawn_width, drawn_height)?;
+    let drawn = RgbaImage::from_raw(drawn_width, drawn_height, pixels)?;
+    Some(Frame::from_parts(drawn, 0, 0, delay))
 }
 
 fn decoder(bytes: &[u8], format: ImageFormat) -> ImageResult<impl ImageDecoder> {
@@ -200,6 +227,7 @@ fn frames<'a>(
     let mut limits = Limits::no_limits();
     limits.max_alloc = Some(canvas_and_result.saturating_add(limit));
     decoder.set_limits(limits)?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut room = limit;
     let mut frames = Vec::new();
     for frame in decoder.into_frames() {
@@ -210,7 +238,9 @@ fn frames<'a>(
         };
         room = room.checked_sub(each).ok_or_else(over_the_limit)?;
         let delay = frame.delay();
-        let mut buffer = frame.into_buffer();
+        let mut image = DynamicImage::from(frame.into_buffer());
+        image.apply_orientation(orientation);
+        let mut buffer = image.into_rgba8();
         converter.convert_rgba8(&mut buffer);
         frames.push(Frame::from_parts(bgra(buffer), 0, 0, delay));
     }
@@ -414,10 +444,7 @@ mod tests {
     #[test]
     fn a_picture_costs_the_pixels_of_every_frame() {
         let frame = || Frame::new(RgbaImage::new(16, 8));
-        let picture = Picture {
-            image: Arc::new(RenderImage::new(vec![frame(), frame(), frame()])),
-            vector: false,
-        };
+        let picture = Picture::from_frames(vec![frame(), frame(), frame()]).unwrap();
         assert_eq!(picture.bytes(), 3 * 16 * 8 * 4);
     }
 
@@ -484,6 +511,65 @@ mod tests {
             "image/png",
             &png_claiming(20_000)
         ))));
+    }
+
+    fn bands(width: u32, height: u32) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |x, y| {
+            let first = x < width.div_ceil(2) && y < height.div_ceil(2);
+            Rgba(if first {
+                [200, 10, 20, 255]
+            } else {
+                [20, 10, 200, 255]
+            })
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_picture_past_the_largest_texture_is_drawn_smaller_and_keeps_its_size(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let svg = cx.update(|cx| cx.svg_renderer());
+        let mut png = Cursor::new(Vec::new());
+        bands(8, 20_000)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let mut gif = Vec::new();
+        let delay = image::Delay::from_saturating_duration(std::time::Duration::from_millis(50));
+        let frame = || Frame::from_parts(bands(20_000, 8), 0, 0, delay);
+        image::codecs::gif::GifEncoder::new(&mut gif)
+            .encode_frames([frame(), frame()])
+            .unwrap();
+        for (bytes, size, texture, frames) in [
+            (png.get_ref(), (8, 20_000), (7, 16_384), 1),
+            (&gif, (20_000, 8), (16_384, 7), 2),
+        ] {
+            let picture = decode(bytes, &svg).unwrap();
+            let sides = |size: Size<DevicePixels>| (size.width.0, size.height.0);
+            assert_eq!(sides(picture.size()), size);
+            assert_eq!(picture.image.frame_count(), frames);
+            for frame in 0..frames {
+                assert_eq!(sides(picture.image.size(frame)), texture);
+                let pixels = picture.image.as_bytes(frame).unwrap().as_chunks::<4>().0;
+                let (first, last) = (pixels[0], pixels[pixels.len() - 1]);
+                assert!(first[2] > 150 && last[0] > 150, "{first:?} {last:?}");
+            }
+            if frames > 1 {
+                assert_eq!(picture.image.delay(1), delay);
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_animated_webp_is_turned_as_its_exif_says(cx: &mut gpui_kit::TestAppContext) {
+        let svg = cx.update(|cx| cx.svg_renderer());
+        let picture = decode(&fixtures::turned_webp(8, 4), &svg).unwrap();
+        assert_eq!(picture.image.frame_count(), 2);
+        for frame in 0..2 {
+            let size = picture.image.size(frame);
+            assert_eq!((size.width.0, size.height.0), (4, 8));
+            let pixels = picture.image.as_bytes(frame).unwrap().as_chunks::<4>().0;
+            assert_eq!((pixels[0], pixels[31]), (fixtures::RED, [200, 10, 20, 255]));
+        }
     }
 
     #[gpui_kit::test]
@@ -651,6 +737,44 @@ pub(crate) mod fixtures {
         bytes.extend(exif);
         bytes.extend(&plain[2..]);
         bytes
+    }
+
+    pub(crate) fn turned_webp(width: u32, height: u32) -> Vec<u8> {
+        let chunk = |kind: &[u8; 4], body: &[u8]| {
+            let len = u32::try_from(body.len()).unwrap().to_le_bytes();
+            let padding = &[0][..body.len() % 2];
+            [&kind[..], &len, body, padding].concat()
+        };
+        let image = image::RgbaImage::from_fn(width, height, |x, _| {
+            image::Rgba(if x < width / 2 {
+                [200, 10, 20, 255]
+            } else {
+                [20, 10, 200, 255]
+            })
+        });
+        let mut still = Cursor::new(Vec::new());
+        image
+            .write_to(&mut still, image::ImageFormat::WebP)
+            .unwrap();
+        let pixels = &still.get_ref()[12..];
+        let size = [width - 1, height - 1]
+            .map(u32::to_le_bytes)
+            .map(|side| [side[0], side[1], side[2]])
+            .concat();
+        let frame = [&[0; 6], &size[..], &[50, 0, 0, 0], pixels].concat();
+        let (animated, with_exif) = (0x02, 0x08);
+        let header = [&[animated | with_exif, 0, 0, 0], &size[..]].concat();
+        let exif = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let body = [
+            b"WEBP".to_vec(),
+            chunk(b"VP8X", &header),
+            chunk(b"ANIM", &[0; 6]),
+            chunk(b"ANMF", &frame),
+            chunk(b"ANMF", &frame),
+            chunk(b"EXIF", exif),
+        ]
+        .concat();
+        chunk(b"RIFF", &body)
     }
 
     pub(crate) fn has_red(image: &gpui_kit::RenderImage) -> bool {

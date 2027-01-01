@@ -152,7 +152,7 @@ impl VideoView {
             start_ms
         };
         if let Some(audio) = &playback.audio
-            && clamped_ms < audio.playable_ms()
+            && sounds_at(audio, audio.playable_ms(), clamped_ms)
         {
             self.engine
                 .load_one_shot(Arc::clone(&path), audio, clamped_ms, false);
@@ -360,16 +360,13 @@ impl VideoView {
             return;
         }
         if let Some(audio) = audio
-            && start < self.soundtrack_ms(&audio)
+            && sounds_at(&audio, self.soundtrack_ms(&audio), start)
             && let Some(path) = self.path.as_ref()
         {
             self.engine
                 .load_one_shot(Arc::clone(path), &audio, start, true);
-            self.start_audio_ticker(cx);
-        } else {
-            self.silent_anchor = Some((self.engine.now(), start));
-            self.start_silent_ticker(cx);
         }
+        self.start_ticker(start, cx);
         cx.notify();
     }
 
@@ -422,8 +419,7 @@ impl VideoView {
         if let Some(audio) = audio
             && let Some(path) = self.path.as_ref()
         {
-            if clamped < self.soundtrack_ms(&audio) {
-                self.silent_anchor = None;
+            if sounds_at(&audio, self.soundtrack_ms(&audio), clamped) {
                 if self.engine.snapshot().path.as_deref() == Some(path.as_ref()) {
                     self.engine.seek_ms(clamped);
                     if was_playing && !self.engine.is_playing() {
@@ -433,17 +429,11 @@ impl VideoView {
                     self.engine
                         .load_one_shot(Arc::clone(path), &audio, clamped, was_playing);
                 }
-                if was_playing {
-                    self.start_audio_ticker(cx);
-                }
-            } else {
-                if self.engine.is_playing_path(path) {
-                    self.engine.pause();
-                }
-                if was_playing {
-                    self.silent_anchor = Some((self.engine.now(), clamped));
-                    self.start_silent_ticker(cx);
-                }
+            } else if self.engine.is_playing_path(path) {
+                self.engine.pause();
+            }
+            if was_playing {
+                self.start_ticker(clamped, cx);
             }
         } else if self.silent_anchor.is_some() {
             self.silent_anchor = Some((self.engine.now(), clamped));
@@ -513,6 +503,17 @@ impl VideoView {
             self.position_ms.min(duration_ms)
         } else {
             self.position_ms
+        }
+    }
+
+    fn start_ticker(&mut self, from_ms: u64, cx: &mut Context<Self>) {
+        let path = self.path.as_deref();
+        if path.is_some_and(|path| self.engine.is_playing_path(path)) {
+            self.silent_anchor = None;
+            self.start_audio_ticker(cx);
+        } else {
+            self.silent_anchor = Some((self.engine.now(), from_ms));
+            self.start_silent_ticker(cx);
         }
     }
 
@@ -651,6 +652,10 @@ fn soundtrack_spec(playback: &VideoPlayback) -> Option<String> {
     }
 }
 
+const fn sounds_at(audio: &DecodedAudio, length_ms: u64, ms: u64) -> bool {
+    ms < length_ms || (length_ms == 0 && audio.streamed)
+}
+
 fn has_known_duration(playback: &VideoPlayback) -> bool {
     playback.metadata.duration_ms > 0
         || playback
@@ -700,7 +705,6 @@ impl Render for VideoView {
         let elapsed_label: SharedString = format_duration_ms(position_ms, precise).into();
         let total_label: SharedString = format_duration_ms(duration_ms, precise).into();
 
-        // Technical specs chips.
         let mut specs: Vec<SharedString> = Vec::new();
         let res = meta.resolution_label();
         if !res.is_empty() {
@@ -1137,7 +1141,6 @@ fn paint_timeline(
         }
     }
 
-    // Background rail.
     window.paint_quad(PaintQuad {
         bounds: Bounds::new(
             point(px(track_x), px(track_y)),
@@ -1150,7 +1153,6 @@ fn paint_timeline(
         border_style: gpui_kit::BorderStyle::default(),
     });
 
-    // Active progress fill.
     let fill_w = (progress.clamp(0.0, 1.0) * draw_w).max(0.0);
     if fill_w > 0.5 {
         window.paint_quad(PaintQuad {
@@ -1166,7 +1168,6 @@ fn paint_timeline(
         });
     }
 
-    // Crisp playhead thumb.
     let head_x = track_x + fill_w;
     window.paint_quad(PaintQuad {
         bounds: Bounds::new(
@@ -1470,6 +1471,57 @@ mod tests {
             assert_eq!(view.position_ms, 600);
         });
         video.update(cx, VideoView::clear);
+    }
+
+    #[gpui_kit::test]
+    fn sound_of_no_stated_length_plays_or_leaves_the_video_to_its_own_clock(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let heard = AudioEngine::without_output(cx.executor());
+        let silent = AudioEngine::new(crate::audio::AudioOutput::Silent, cx.executor());
+        for (engine, sounds) in [(heard, true), (silent, false)] {
+            let playback = VideoPlayback {
+                metadata: crate::video::decode::VideoMetadata {
+                    has_audio: true,
+                    ..Default::default()
+                },
+                stream: Arc::new(VideoStream::from_test_frames(&[0, 200, 400], false)),
+                audio: Some(DecodedAudio {
+                    metadata: crate::audio::decode::AudioMetadata {
+                        sample_rate: 16_000,
+                        channels: 1,
+                        ..Default::default()
+                    },
+                    peaks: crate::audio::WaveformPeaks::default(),
+                    samples: Arc::from([]),
+                    total_frames: 0,
+                    streamed: true,
+                }),
+            };
+            let video = cx.update(|cx| {
+                let state = cx.new(|cx| AppState::new(crate::Launch::Empty, cx));
+                let volume = cx.new(|_| SliderState::new());
+                let engine = engine.clone();
+                cx.new(|cx| VideoView::new(state, engine, volume, false, cx))
+            });
+            video.update(cx, |view, cx| {
+                let path = Arc::from(Path::new("cut_short.mkv"));
+                view.show(path, "cut_short.mkv".into(), 0, playback, Some(100), cx);
+                view.toggle_play(cx);
+                assert!(view.is_playing());
+                assert_eq!(engine.is_playing(), sounds);
+                assert_eq!(view.current_position_ms(), 100);
+                view.seek_ms(200, cx);
+                assert!(view.is_playing());
+                assert_eq!(engine.is_playing(), sounds);
+            });
+            cx.executor().advance_clock(Duration::from_millis(100));
+            video.update(cx, |view, cx| {
+                let position = view.current_position_ms();
+                assert_eq!(position, if sounds { 200 } else { 300 });
+                view.clear(cx);
+            });
+        }
     }
 
     #[gpui_kit::test]

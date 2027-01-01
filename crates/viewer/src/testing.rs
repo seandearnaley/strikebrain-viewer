@@ -7,8 +7,8 @@ use explorer::HeldNode;
 use futures::FutureExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
-    point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, InputEvent as _, KeyDownEvent, KeyUpEvent,
+    Keystroke, TestAppContext, WindowBounds, WindowOptions, point, px, size,
 };
 
 use crate::search::backend::WIDTH;
@@ -129,6 +129,28 @@ pub(crate) fn click_row(
         window.click(("row", row), cx);
     })
     .expect("the window is open");
+}
+
+pub(crate) fn press_and_release(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    key: &'static str,
+) {
+    let keystroke = Keystroke::parse(key).expect("a key's name");
+    let down = KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    let up = KeyUpEvent { keystroke };
+    for event in [down.to_platform_input(), up.to_platform_input()] {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_event(event, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+    }
 }
 
 pub(crate) fn node_at(cx: &mut TestAppContext, view: &Entity<AppView>, path: &Path) -> HeldNode {

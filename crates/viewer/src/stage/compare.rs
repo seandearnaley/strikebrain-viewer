@@ -34,7 +34,6 @@ use super::load::{Stamp, decode as decode_text, open_regular};
 use super::picture::{self, Picture};
 
 pub(crate) const MAX_COMPARE_PANES: usize = 4;
-const TEXT_PREVIEW_BYTES: usize = 4_096;
 const TEXT_PREVIEW_LINES: usize = 24;
 const PANE_LABELS: [&str; MAX_COMPARE_PANES] = ["A", "B", "C", "D"];
 const ZOOM_STEP: f32 = 1.25;
@@ -371,9 +370,14 @@ impl CompareView {
                 .collect()
         };
         for (path, size) in items.into_iter().zip(sizes) {
-            let pane = existing.remove(&path);
-            self.panes
-                .push(pane.unwrap_or_else(|| ComparePane::new(path, size)));
+            let pane = existing.remove(&path).unwrap_or_else(|| {
+                let mut pane = ComparePane::new(path, size);
+                if self.sync_zoom {
+                    (pane.zoom, pane.pan) = (self.zoom, self.pan);
+                }
+                pane
+            });
+            self.panes.push(pane);
         }
         release_pane_images(existing.into_values(), cx);
         self.active = self
@@ -1277,10 +1281,6 @@ fn load_pane_content(
             }
         }
         Viewer::Code | Viewer::Markdown => {
-            let limit = TEXT_PREVIEW_BYTES.saturating_sub(head.len());
-            if limit > 0 {
-                let _more = file.take(limit as u64).read_to_end(&mut head);
-            }
             let text = decode_text(head);
             let excerpt: String = text
                 .lines()
@@ -1332,7 +1332,7 @@ fn render_zoomed_image(
                     img(image)
                         .w(px(draw_w))
                         .h(px(draw_h))
-                        .object_fit(ObjectFit::Contain),
+                        .object_fit(ObjectFit::Fill),
                 )
                 .into_any_element();
         }
@@ -1357,7 +1357,8 @@ fn render_zoomed_image(
                     .left(px(left))
                     .top(px(top))
                     .w(px(draw_w))
-                    .h(px(draw_h)),
+                    .h(px(draw_h))
+                    .object_fit(ObjectFit::Fill),
             )
             .into_any_element()
     })
@@ -1397,7 +1398,10 @@ mod tests {
         }
         let (handle, view) = open_app(cx, root, Session::default());
         let (state, compare) = view.read_with(cx, |view, cx| {
-            (view.state().clone(), view.stage().read(cx).compare.clone())
+            (
+                view.state().clone(),
+                view.stage_entity().read(cx).compare.clone(),
+            )
         });
         state.update(cx, |state, cx| {
             assert!(state.open_compare(paths.clone(), cx));
@@ -1467,6 +1471,14 @@ mod tests {
     fn a_renamed_file_stays_in_the_comparison(cx: &mut TestAppContext) {
         let open = compare(cx, &["a.png", "b.png"]);
         let renamed = open.paths[0].with_file_name("a2.png");
+        let pan = gpui_kit::point(0.5, -0.5);
+        open.compare.update(cx, |view, cx| {
+            view.set_zoom(2.0, cx);
+            view.pan = pan;
+            for pane in &mut view.panes {
+                pane.pan = pan;
+            }
+        });
         open.state.update(cx, |_, cx| {
             let path = open.paths[0].clone();
             let new_name = "a2.png".to_owned();
@@ -1481,6 +1493,12 @@ mod tests {
         };
         let after = vec![renamed.clone(), open.paths[1].clone()];
         assert_eq!(compared(cx), (after, renamed));
+
+        open.compare.update(cx, |view, cx| {
+            view.toggle_sync_zoom(cx);
+            assert_eq!([0, 1].map(|ix| view.effective_zoom(ix)), [2.0, 2.0]);
+            assert_eq!([0, 1].map(|ix| view.effective_pan(ix)), [pan, pan]);
+        });
 
         cx.update_window(open.handle, |_, window, cx| {
             window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx);

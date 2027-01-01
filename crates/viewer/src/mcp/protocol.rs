@@ -146,7 +146,7 @@ pub(crate) fn tools_list_result() -> Value {
             },
             {
                 "name": "describe_command",
-                "description": "Fetch full parameter JSON Schema, safety tier, undo/dry-run capability, active keybinding, and availability for 1 to 10 command IDs.",
+                "description": "Fetch full parameter JSON Schema, safety tier, undo/dry-run capability, default keybindings, and availability for 1 to 10 command IDs.",
                 "annotations": {
                     "title": "Describe Commands",
                     "readOnlyHint": true,
@@ -361,7 +361,7 @@ pub(crate) fn resource_templates_list_result() -> Value {
             {
                 "uriTemplate": "strikebrain://commands/{id}",
                 "name": "Command Specification",
-                "description": "Full schema, safety tier, keybinding, and availability for a single command ID.",
+                "description": "Full schema, safety tier, default keybindings, and availability for a single command ID.",
                 "mimeType": "application/json"
             }
         ]

@@ -3,23 +3,28 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ignore::IncrementalIgnore;
-
-use super::{ALWAYS_SKIPPED, ScanError, ScanOptions, entry_kind, matcher};
+use super::rules::IgnoreLayer;
+use super::{ALWAYS_SKIPPED, ScanError, ScanOptions, entry_kind};
 use crate::tree::RawTree;
 use crate::{Kind, SavedFolder, Tree};
 
 /// A partial tree grown by reading one directory at a time. The recursive
 /// indexer runs independently. Only directories discovered in a listing
-/// can be opened, using the same root-relative ignore rules as the indexer.
+/// can be opened, using the same ignore rules as the indexer.
 #[derive(Debug)]
 pub struct DirectoryOutline {
     root: PathBuf,
-    matcher: IncrementalIgnore,
     raw: RawTree,
-    unread: HashMap<PathBuf, u32>,
+    unread: HashMap<PathBuf, Unread>,
+}
+
+#[derive(Debug)]
+struct Unread {
+    id: u32,
+    rules: Option<Arc<IgnoreLayer>>,
 }
 
 impl DirectoryOutline {
@@ -40,11 +45,14 @@ impl DirectoryOutline {
             .file_name()
             .unwrap_or(root.as_os_str())
             .to_string_lossy();
+        let top = Unread {
+            id: 0,
+            rules: (!options.show_ignored).then(|| IgnoreLayer::for_root(root, true)),
+        };
         let mut outline = Self {
             root: root.to_owned(),
-            matcher: matcher(root, options),
             raw: RawTree::new(&name, false)?,
-            unread: HashMap::from([(root.to_owned(), 0)]),
+            unread: HashMap::from([(root.to_owned(), top)]),
         };
         outline.list(root, cancel)?;
         if let Some(saved) = saved {
@@ -81,7 +89,7 @@ impl DirectoryOutline {
     }
 
     fn list(&mut self, dir: &Path, cancel: &AtomicBool) -> Result<bool, ScanError> {
-        let Some(parent) = self.unread.remove(dir) else {
+        let Some(Unread { id: parent, rules }) = self.unread.remove(dir) else {
             return Ok(false);
         };
         if cancel.load(Ordering::Relaxed) {
@@ -98,6 +106,7 @@ impl DirectoryOutline {
             Err(err) if parent == 0 => return Err(ScanError::Root(err)),
             Err(_) => self.raw.set_kind(parent, Kind::Unreadable),
             Ok(entries) => {
+                let rules = rules.map(|rules| rules.for_unlisted_dir(dir));
                 for entry in entries {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(ScanError::Cancelled);
@@ -111,19 +120,17 @@ impl DirectoryOutline {
                         continue;
                     };
                     let path = dir.join(&name);
-                    let relative = path
-                        .strip_prefix(&self.root)
-                        .map_err(|err| ScanError::Root(std::io::Error::other(err)))?;
-                    if self
-                        .matcher
-                        .matched(relative, kind == Kind::Dir)
-                        .is_ignore()
+                    let is_dir = kind == Kind::Dir;
+                    if rules
+                        .as_ref()
+                        .is_some_and(|rules| rules.is_ignored(&path, is_dir))
                     {
                         continue;
                     }
                     let id = self.raw.push_os(parent, &name, kind)?;
-                    if kind == Kind::Dir {
-                        self.unread.insert(path, id);
+                    if is_dir {
+                        let rules = rules.clone();
+                        self.unread.insert(path, Unread { id, rules });
                     }
                 }
             }

@@ -180,6 +180,10 @@ pub(crate) fn grouped_u64(n: u64) -> String {
     grouped_digits(&n.to_string())
 }
 
+pub(crate) fn counted(n: u64, one: &str) -> String {
+    format!("{} {one}{}", grouped_u64(n), if n == 1 { "" } else { "s" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::grouped;

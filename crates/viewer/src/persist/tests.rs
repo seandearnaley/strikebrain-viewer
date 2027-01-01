@@ -552,6 +552,36 @@ fn the_state_lives_in_the_config_folder_named_for_the_app() {
 }
 
 #[test]
+fn shortcuts_history_and_the_instance_file_sit_beside_the_state_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("trial.json");
+    let store = StateStore::at(&state);
+    let own = store.own_files();
+    for path in [&store.keymap, &store.command_history, &store.mcp_instance] {
+        assert_eq!(path.parent(), state.parent());
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("trial.json."), "{name}");
+        assert!(own.contains(path));
+        assert!(own.contains(&dir.path().join(format!(".{name}.lock"))));
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_updated_stays_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keymap.json");
+    fs::write(&path, "before").unwrap();
+    super::update_file(&path, |_| Err(std::io::ErrorKind::Other.into())).unwrap_err();
+    assert_eq!(fs::read(&path).unwrap(), b"before");
+
+    let folder = dir.path().join("folder.json");
+    fs::create_dir_all(folder.join("inside")).unwrap();
+    super::update_file(&folder, |_| Ok(Vec::new())).unwrap_err();
+    let names = names_in(dir.path());
+    assert!(!names.iter().any(|name| name.contains(".tmp")), "{names:?}");
+}
+
+#[test]
 fn the_bundle_names_the_same_identifier() {
     let plist = include_str!("../../bundle/Info.plist");
     assert!(plist.contains(&format!("<string>{APP_ID}</string>")));

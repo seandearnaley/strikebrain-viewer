@@ -63,6 +63,7 @@ pub(super) enum Remove {
 
 pub(super) enum Settings {
     Reading,
+    ReadingStale,
     Storage(Storage),
     Error(String),
 }
@@ -131,7 +132,7 @@ pub(super) struct Storage {
     media: ModelStatus,
     media_partial: u64,
     indexes: Vec<search::StoredIndex>,
-    pub(super) issues: Vec<search::issues::IndexIssue>,
+    pub(super) issues: Arc<[search::issues::IndexIssue]>,
     log: Option<PathBuf>,
     thumbnails: Option<u64>,
 }
@@ -153,7 +154,9 @@ impl Storage {
             media: search::media_status(dir, profile),
             media_partial: search::media_partial_bytes(dir, profile)?,
             indexes: search::catalog(dir, profile)?,
-            issues: search::read_all_issues(dir, profile).unwrap_or_default(),
+            issues: search::read_all_issues(dir, profile)
+                .unwrap_or_default()
+                .into(),
             thumbnails: thumb_dir.map(disk_cache::disk_usage),
         })
     }
@@ -188,7 +191,7 @@ impl Render for IndexSettingsView {
             Some(Settings::Storage(storage)) => {
                 this.storage_controls(&panel, storage, body_height, &self.issues_scroll, cx)
             }
-            Some(Settings::Reading) | None => v_flex()
+            Some(Settings::Reading | Settings::ReadingStale) | None => v_flex()
                 .id("search-storage")
                 .test_support()
                 .w_full()
@@ -381,7 +384,10 @@ impl ExplorerPanel {
             self.content.initial_settings_tab = Some(self.default_tab_for(&storage));
         }
         self.emit_model_state(cx);
-        self.content.settings = Some(Settings::Storage(storage));
+        let read = self.content.settings.replace(Settings::Storage(storage));
+        if matches!(read, Some(Settings::ReadingStale)) {
+            self.refresh_storage_quiet(cx);
+        }
     }
 
     fn verify_installed_asset(&mut self, is_media: bool, cx: &mut Context<Self>) {
@@ -531,6 +537,12 @@ impl ExplorerPanel {
 
     pub(super) fn refresh_storage_quiet(&mut self, cx: &mut Context<Self>) {
         if self.content.settings.is_none() || self.content.library.is_removing() {
+            return;
+        }
+        if let Some(settings @ (Settings::Reading | Settings::ReadingStale)) =
+            &mut self.content.settings
+        {
+            *settings = Settings::ReadingStale;
             return;
         }
         let Some(dir) = self.content.store.clone() else {
@@ -1542,6 +1554,33 @@ mod tests {
         app.panel.update(cx, |panel, _| {
             assert_eq!(*check_of(panel, false), VerifyState::Corrupted);
             assert_eq!(*check_of(panel, true), VerifyState::Corrupted);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_pass_that_ends_during_a_read_leaves_the_read_to_finish(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        open_settings(&app, cx);
+        let index = search::index_path(app.store.path(), ModelProfile::default(), app.root());
+        let indexes = index.parent().unwrap();
+        std::fs::create_dir_all(indexes.parent().unwrap()).unwrap();
+        std::fs::write(indexes, "not a folder").unwrap();
+        app.panel.update(cx, |panel, cx| {
+            panel.storage_operation(Some(Remove::Thumbnails), cx);
+            panel.refresh_storage_quiet(cx);
+        });
+        cx.run_until_parked();
+        let reads = app.panel.update(cx, |panel, cx| {
+            assert!(matches!(panel.content.settings, Some(Settings::Error(_))));
+            std::fs::remove_file(indexes).unwrap();
+            panel.storage_operation(None, cx);
+            panel.refresh_storage_quiet(cx);
+            panel.content.settings_generation
+        });
+        cx.run_until_parked();
+        app.panel.update(cx, |panel, _| {
+            assert!(matches!(panel.content.settings, Some(Settings::Storage(_))));
+            assert_eq!(panel.content.settings_generation, reads + 1, "read again");
         });
     }
 

@@ -120,37 +120,31 @@ fn work_units(counts: KindCounts, media_vectors: bool) -> f64 {
 }
 
 #[derive(Default)]
-struct KindRate {
-    recent: VecDeque<(Instant, usize)>,
-    measured_rate: Option<f64>,
-}
+struct RateWindow(VecDeque<(Instant, usize)>);
 
-impl KindRate {
+impl RateWindow {
     fn record(&mut self, now: Instant, delta: usize) {
         if delta == 0 {
             return;
         }
-        self.recent.push_back((now, delta));
+        self.0.push_back((now, delta));
         while self
-            .recent
+            .0
             .front()
             .is_some_and(|&(ts, _)| now.saturating_duration_since(ts) > RATE_WINDOW)
         {
-            self.recent.pop_front();
-        }
-        if let Some(live) = self.live_rate_at(now) {
-            self.measured_rate = Some(live);
+            self.0.pop_front();
         }
     }
 
-    fn live_rate_at(&self, now: Instant) -> Option<f64> {
-        let &(last_ts, _) = self.recent.back()?;
+    fn rate_at(&self, now: Instant) -> Option<f64> {
+        let &(last_ts, _) = self.0.back()?;
         if now.saturating_duration_since(last_ts) > RATE_STALE_AFTER {
             return None;
         }
         let mut window_files = 0usize;
         let mut oldest = last_ts;
-        for &(ts, delta) in &self.recent {
+        for &(ts, delta) in &self.0 {
             if now.saturating_duration_since(ts) <= RATE_WINDOW {
                 if window_files == 0 {
                     oldest = ts;
@@ -168,9 +162,24 @@ impl KindRate {
         let rate = encoded / span.as_secs_f64();
         (rate >= 0.1).then_some(rate)
     }
+}
+
+#[derive(Default)]
+struct KindRate {
+    recent: RateWindow,
+    measured_rate: Option<f64>,
+}
+
+impl KindRate {
+    fn record(&mut self, now: Instant, delta: usize) {
+        self.recent.record(now, delta);
+        if let Some(live) = self.recent.rate_at(now) {
+            self.measured_rate = Some(live);
+        }
+    }
 
     fn rate_at(&self, now: Instant) -> Option<f64> {
-        self.live_rate_at(now).or(self.measured_rate)
+        self.recent.rate_at(now).or(self.measured_rate)
     }
 }
 
@@ -286,7 +295,7 @@ struct Source {
     /// two batches names none.
     gpu: bool,
     run_started: Option<Instant>,
-    recent_completions: VecDeque<(Instant, usize)>,
+    recent_completions: RateWindow,
     recent_timings: VecDeque<TimingSample>,
     counts: Option<Results>,
     estimate: Option<SourceEstimate>,
@@ -305,7 +314,7 @@ impl Source {
             phase: None,
             gpu: true,
             run_started: None,
-            recent_completions: VecDeque::new(),
+            recent_completions: RateWindow::default(),
             recent_timings: VecDeque::new(),
             counts: None,
             estimate: None,
@@ -336,17 +345,7 @@ impl Source {
     }
 
     fn record_completions(&mut self, now: Instant, delta: usize) {
-        if delta == 0 {
-            return;
-        }
-        self.recent_completions.push_back((now, delta));
-        while self
-            .recent_completions
-            .front()
-            .is_some_and(|&(ts, _)| now.saturating_duration_since(ts) > RATE_WINDOW)
-        {
-            self.recent_completions.pop_front();
-        }
+        self.recent_completions.record(now, delta);
     }
 
     fn record_timing(&mut self, now: Instant, sample: BatchTiming) {
@@ -535,29 +534,7 @@ impl Source {
     }
 
     fn files_per_sec_at(&self, now: Instant) -> Option<f64> {
-        let &(last_ts, _) = self.recent_completions.back()?;
-        if now.saturating_duration_since(last_ts) > RATE_STALE_AFTER {
-            return None;
-        }
-        let mut window_files = 0usize;
-        let mut oldest = last_ts;
-        for &(ts, delta) in &self.recent_completions {
-            if now.saturating_duration_since(ts) <= RATE_WINDOW {
-                if window_files == 0 {
-                    oldest = ts;
-                }
-                window_files += delta;
-            }
-        }
-        if window_files < 3 {
-            return None;
-        }
-        let span = now
-            .saturating_duration_since(oldest)
-            .max(Duration::from_millis(1000));
-        let encoded = f64::from(u32::try_from(window_files).unwrap_or(u32::MAX));
-        let rate = encoded / span.as_secs_f64();
-        (rate >= 0.1).then_some(rate)
+        self.recent_completions.rate_at(now)
     }
 
     fn files_per_sec(&self) -> Option<f64> {
@@ -1073,6 +1050,10 @@ impl ExplorerPanel {
         self.content.library.policies.clone()
     }
 
+    pub(crate) fn is_index_root(&self, root: &Path) -> bool {
+        self.content.library.has_source(root)
+    }
+
     pub(crate) fn folder_policy(&self, root: &Path) -> FolderIndexPolicy {
         self.content.library.policy(root)
     }
@@ -1318,7 +1299,7 @@ impl ExplorerPanel {
 
     /// Whether `path` belongs to a folder that can be re-indexed right now:
     /// nothing is indexed while paused.
-    pub(in crate::explorer_panel) fn can_reindex(&self, path: &Path, cx: &gpui_kit::App) -> bool {
+    pub(crate) fn can_reindex(&self, path: &Path, cx: &gpui_kit::App) -> bool {
         self.content.store.is_some()
             && self.content.installed
             && !self.indexing_paused()
@@ -1460,7 +1441,7 @@ impl ExplorerPanel {
         source.queue = QueueState::Current;
         source.phase = None;
         source.run_started = Some(now);
-        source.recent_completions.clear();
+        source.recent_completions = RateWindow::default();
         source.recent_timings.clear();
         source.counts = None;
         source.error = None;
@@ -1643,7 +1624,7 @@ impl ExplorerPanel {
             }
             source.phase = None;
             source.run_started = None;
-            source.recent_completions.clear();
+            source.recent_completions = RateWindow::default();
             source.recent_timings.clear();
             if cancelled {
                 if source.queue != QueueState::Excluded {
@@ -1717,7 +1698,7 @@ impl ExplorerPanel {
             }
             source.phase = None;
             source.run_started = None;
-            source.recent_completions.clear();
+            source.recent_completions = RateWindow::default();
             source.recent_timings.clear();
             source.counts = None;
             source.invalidate_estimate();
@@ -1807,7 +1788,7 @@ mod tests {
             ..crate::Session::default()
         };
         let (_, view) = crate::testing::open_app(cx, root.clone(), session);
-        let panel = cx.read_entity(&view, |view, _| view.explorer().clone());
+        let panel = cx.read_entity(&view, |view, _| view.explorer_entity().clone());
         panel.update(cx, |panel, cx| {
             panel.content.installed = true;
             assert!(panel.content.library.source(&root).is_some());
@@ -2079,9 +2060,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn per_folder_policy_updates_and_retry_issues_work_through_explorer_panel(
-        cx: &mut TestAppContext,
-    ) {
+    fn per_folder_policy_updates_work_through_explorer_panel(cx: &mut TestAppContext) {
         with_library(cx, |panel, root, cx| {
             panel.content.library.paused = true;
             assert!(panel.folder_policy(root).is_default());
@@ -2101,9 +2080,83 @@ mod tests {
                 panel.folder_policy(root).excluded_subfolders,
                 Vec::<String>::new()
             );
-            panel.retry_folder_issues(root, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn retrying_a_folders_issues_clears_them_and_queues_it_again(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        let root = explorer::canonical(app.root()).unwrap();
+        app.panel.update(cx, |panel, cx| {
+            panel.content.installed = true;
+            panel.content.library.paused = true;
+            let source = panel.content.library.source(&root).unwrap();
+            source.queue = QueueState::Current;
+            source.error = Some("The disk is full".into());
+            source.counts = Some(Results {
+                errors: 2,
+                complete: true,
+                ..Results::default()
+            });
+            panel.retry_folder_issues(&root, cx);
         });
         cx.run_until_parked();
+        app.panel.update(cx, |panel, _| {
+            let source = panel.content.library.source(&root).unwrap();
+            assert!(source.queue == QueueState::Pending);
+            assert!(source.error.is_none() && source.counts.is_none());
+        });
+    }
+
+    fn stored(root: &Path, errors: usize, warnings: usize) -> crate::search::StoredIndex {
+        crate::search::StoredIndex {
+            path: root.join("index.sqlite"),
+            label: root.to_string_lossy().into_owned(),
+            bytes: 0,
+            indexed_count: 0,
+            issue_summary: crate::search::issues::FolderIssueSummary { errors, warnings },
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_issue_badge_keeps_what_is_stored_until_a_pass_completes(cx: &mut TestAppContext) {
+        with_library(cx, |panel, root, _| {
+            let indexes = [stored(root, 300, 4)];
+            let mut badge = |errors, warnings, complete| {
+                panel.content.library.source(root).unwrap().counts = Some(Results {
+                    errors,
+                    warnings,
+                    complete,
+                    ..Results::default()
+                });
+                let summary = panel.total_issue_counts(&indexes, true);
+                (summary.errors, summary.warnings)
+            };
+            assert_eq!(badge(0, 0, false), (300, 4), "a pass has only begun");
+            assert_eq!(badge(20, 9, false), (300, 9), "it found new warnings");
+            assert_eq!(badge(2, 0, true), (2, 0), "it ended");
+        });
+    }
+
+    #[test]
+    fn a_folders_status_names_the_scan_and_its_failure() {
+        let mut source = Source::new(PathBuf::from("/photos"));
+        source.counts = Some(Results::default());
+        source.phase = Some(IndexPhase::Scanning {
+            scanned: 12_000,
+            total: 400_000,
+        });
+        assert_eq!(source.status(false), "Scanning 12,000 / 400,000");
+        source.phase = Some(IndexPhase::Scanning {
+            scanned: 0,
+            total: 0,
+        });
+        assert_eq!(source.status(false), "Scanning…");
+
+        source.phase = None;
+        source.counts = None;
+        source.error = Some("The disk is full".into());
+        assert_eq!(source.status(true), "The disk is full");
     }
 
     #[gpui_kit::test]

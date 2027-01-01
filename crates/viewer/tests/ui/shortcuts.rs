@@ -7,7 +7,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 use viewer::keys::{OpenKeyboardShortcuts, OpenMcpControlCenter};
-use viewer::{AppState, FolderLayout, Launch, McpAccessMode, Session, TrashBackend};
+use viewer::{AppState, FolderLayout, Launch, McpAccessMode, Session, StateStore, TrashBackend};
 
 use crate::{
     click, clipboard, dispatch, folder, open_app, open_app_with_session, press, read, until,
@@ -139,6 +139,45 @@ fn mcp_dialog_toggles_server_copies_config_and_keeps_default_bar_quiet(cx: &mut 
 
     click(cx, handle, "mcp-dialog-close");
     assert!(!has_element(cx, handle, "mcp-dialog"));
+}
+
+#[gpui_kit::test]
+fn a_mode_for_one_run_is_not_saved(cx: &mut TestAppContext) {
+    let dir = folder(&[("a.txt", "a")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let store = StateStore::at(state_dir.path().join("state.json"));
+    let session = Session {
+        mcp_mode: McpAccessMode::ReadOnly,
+        mcp_mode_once: Some(McpAccessMode::UiControl),
+        store: Some(store.clone()),
+        ..Session::default()
+    };
+    let (_, view) =
+        open_app_with_session(cx, Launch::Folders(vec![dir.path().to_owned()]), session);
+    let mode = cx.update(|cx| view.read(cx).mcp_mode());
+    assert_eq!(mode, McpAccessMode::UiControl);
+    cx.quit();
+    assert_eq!(store.load().unwrap().mcp_mode, McpAccessMode::ReadOnly);
+}
+
+#[gpui_kit::test]
+fn an_mcp_server_that_cannot_start_leaves_the_saved_mode(cx: &mut TestAppContext) {
+    let dir = folder(&[("a.txt", "a")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let store = StateStore::at(state_dir.path().join("state.json"));
+    let blocked = state_dir.path().join("a file");
+    std::fs::write(&blocked, "").unwrap();
+    let session = Session {
+        mcp_mode: McpAccessMode::UiControl,
+        mcp_instance_path: Some(blocked.join("mcp-instance.json")),
+        store: Some(store.clone()),
+        ..Session::default()
+    };
+    let (_, view) =
+        open_app_with_session(cx, Launch::Folders(vec![dir.path().to_owned()]), session);
+    assert_eq!(cx.update(|cx| view.read(cx).mcp_mode()), McpAccessMode::Off);
+    cx.quit();
+    assert_eq!(store.load().unwrap().mcp_mode, McpAccessMode::UiControl);
 }
 
 #[gpui_kit::test]
@@ -746,4 +785,89 @@ async fn live_mcp_preserves_symlink_targets_undoes_created_folders_honors_dry_ru
     })
     .unwrap();
     cx.run_until_parked();
+}
+
+fn edit_shortcut(cx: &mut TestAppContext, handle: AnyWindowHandle, command: &str) {
+    dispatch(cx, handle, OpenKeyboardShortcuts);
+    cx.update_window(handle, |_, window, cx| window.input(command, cx))
+        .expect("an open window");
+    cx.run_until_parked();
+    click(cx, handle, ("shortcut-edit", 0_usize));
+    assert!(has_element(cx, handle, "shortcut-recorder"));
+}
+
+#[gpui_kit::test]
+fn escape_while_recording_returns_to_the_list(cx: &mut TestAppContext) {
+    let dir = folder(&[("a.txt", "a")]);
+    let (handle, _) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    edit_shortcut(cx, handle, "view.toggle_sidebar");
+    press(cx, handle, "escape");
+    assert!(!has_element(cx, handle, "shortcut-recorder"));
+    assert!(has_element(cx, handle, "shortcuts-dialog"));
+    press(cx, handle, "escape");
+    assert!(!has_element(cx, handle, "shortcuts-dialog"));
+}
+
+#[gpui_kit::test]
+fn the_recorder_takes_keys_that_are_already_bound(cx: &mut TestAppContext) {
+    let dir = folder(&[("a.txt", "a")]);
+    let (handle, _) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let keymap = dir.path().join("keymap.json");
+    let chord = r#"{"version":1,"overrides":[{"command":"nav.go_back","keys":"g s"}]}"#;
+    std::fs::write(&keymap, chord).unwrap();
+    cx.update(|cx| viewer::load_keymap_file(keymap, cx));
+
+    edit_shortcut(cx, handle, "view.toggle_sidebar");
+    press(cx, handle, "g");
+    press(cx, handle, "s");
+    assert!(has_element(cx, handle, "shortcut-conflict-warning"));
+    click(cx, handle, "shortcut-record-cancel");
+
+    click(cx, handle, ("shortcut-edit", 0_usize));
+    press(cx, handle, "tab");
+    assert!(has_element(cx, handle, "shortcut-conflict-warning"));
+}
+
+#[gpui_kit::test]
+fn a_recorded_shortcut_is_saved_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = folder(&[("a.txt", "a")]);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    edit_shortcut(cx, handle, "view.toggle_sidebar");
+    for key in ["f9", "tab", "tab", "enter"] {
+        press(cx, handle, key);
+    }
+    assert!(!has_element(cx, handle, "shortcut-recorder"));
+    click(cx, handle, "shortcuts-close");
+    press(cx, handle, "f9");
+    assert!(cx.update(|cx| view.read(cx).explorer_hidden()));
+}
+
+#[gpui_kit::test]
+fn recording_ends_when_focus_leaves_or_the_dialog_closes(cx: &mut TestAppContext) {
+    let dir = folder(&[("a.txt", "a")]);
+    let (handle, _) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    cx.update_window(handle, |_, window, _| window.activate_window())
+        .unwrap();
+    edit_shortcut(cx, handle, "view.toggle_sidebar");
+    click(cx, handle, "shortcuts-filter-input");
+    assert!(!has_element(cx, handle, "shortcut-recorder"));
+
+    click(cx, handle, ("shortcut-edit", 0_usize));
+    assert!(has_element(cx, handle, "shortcut-recorder"));
+    click(cx, handle, "shortcuts-close");
+    press(cx, handle, "f1");
+    assert!(has_element(cx, handle, "command-palette"));
+}
+
+#[gpui_kit::test]
+fn a_shortcut_that_cannot_be_saved_says_so(cx: &mut TestAppContext) {
+    let dir = folder(&[("a.txt", "a")]);
+    let (handle, _) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let under_a_file = dir.path().join("a.txt").join("keymap.json");
+    cx.update(|cx| viewer::load_keymap_file(under_a_file, cx));
+    edit_shortcut(cx, handle, "view.toggle_sidebar");
+    press(cx, handle, "f9");
+    click(cx, handle, "shortcut-record-save");
+    assert!(has_element(cx, handle, "shortcuts-error"));
+    assert!(has_element(cx, handle, "shortcut-recorder"));
 }

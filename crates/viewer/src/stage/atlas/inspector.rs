@@ -27,6 +27,7 @@ use super::{
 use crate::menus::{REVEAL, REVEAL_SHORT};
 use crate::row::file_icon;
 use crate::search::MediaKind;
+use crate::search::slab::similarity_pct;
 use crate::stage::gallery::thumbs::Look;
 use crate::theme::TABULAR_FIGURES;
 
@@ -201,20 +202,7 @@ impl AtlasView {
                     .extension()
                     .and_then(|e| e.to_str())
                     .unwrap_or_default();
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "clamped cosine score maps cleanly to percentage"
-                )]
-                let pct: SharedString = {
-                    let c = score.clamp(0.0, 1.0);
-                    let n = if c >= 0.9999 {
-                        100
-                    } else {
-                        ((c * 100.0).floor() as u8).min(99)
-                    };
-                    format!("{n}%").into()
-                };
+                let pct: SharedString = format!("{}%", similarity_pct(score)).into();
                 Some(
                     h_flex()
                         .id(("atlas-neighbor", rank))

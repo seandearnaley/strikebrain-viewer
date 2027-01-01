@@ -2,9 +2,8 @@
 //! [`super::StorageView`] (`STR-67`).
 //!
 //! Runs zero-inference perceptual clustering over the active Storage scope's
-//! cached SQLite vectors, honoring active sidebar kind/query filters, and
-//! provides non-destructive review actions (`Open in Viewer`, `Check Redundant`,
-//! `Reveal in Finder`).
+//! cached SQLite vectors, honoring active sidebar kind/query filters. Redundant
+//! copies can go to the Trash: only text is compared byte for byte first.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
@@ -34,7 +33,7 @@ use crate::search::diff::is_as_indexed;
 use crate::search::graph::{
     DuplicateGroup, DuplicateMember, DuplicateSensitivity, detect_near_duplicates,
 };
-use crate::search::slab::CentroidItem;
+use crate::search::slab::{CentroidItem, similarity_pct};
 use crate::stage::Load;
 use crate::stage::gallery::disk_cache::DiskCache;
 use crate::stage::gallery::read::{self as thumb_read, Read as ThumbRead};
@@ -43,6 +42,7 @@ use crate::stage::load::open_regular;
 use crate::theme::TABULAR_FIGURES;
 
 const LOUPE_THUMB_BYTES: usize = 16 * 1024 * 1024;
+const LOUPE_THUMB_LOADS: usize = 4;
 const DUP_ROW_HEIGHT: f32 = 54.0;
 const COMPARE_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -74,28 +74,6 @@ fn files_bytes_identical(a: &Path, b: &Path, expected_size: u64) -> bool {
     }
     let mut extra = [0_u8; 1];
     matches!(file_a.read(&mut extra), Ok(0)) && matches!(file_b.read(&mut extra), Ok(0))
-}
-
-/// Formats a cosine similarity score as a percentage without rounding non-exact pairs up to 100%.
-pub(super) fn similarity_pct(score: f32) -> u8 {
-    crate::search::slab::similarity_pct(score)
-}
-
-fn disk_allocated_bytes(meta: &std::fs::Metadata) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        meta.blocks().saturating_mul(512)
-    }
-    #[cfg(not(unix))]
-    {
-        let len = meta.len();
-        if len == 0 {
-            0
-        } else {
-            len.div_ceil(4096).saturating_mul(4096)
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -172,7 +150,7 @@ impl GroupsOnDisk {
             let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
             for member in &group.members {
                 if let Ok(meta) = std::fs::symlink_metadata(&member.path) {
-                    allocated_bytes.insert(member.path.clone(), disk_allocated_bytes(&meta));
+                    allocated_bytes.insert(member.path.clone(), explorer::allocated_bytes(&meta));
                     #[cfg(unix)]
                     if let Some(inode) = inode_key(&meta)
                         && !seen_inodes.insert(inode)
@@ -324,15 +302,16 @@ impl DuplicatesState {
     }
 
     pub(super) fn drain_thumbs(&mut self) -> Vec<Arc<gpui_kit::RenderImage>> {
-        self.stop_thumbs();
+        self.thumb_loads.clear();
         self.thumbs.drain()
     }
 
-    pub(super) fn stop_thumbs(&mut self) {
-        for load in self.thumb_loads.values() {
-            load.stop.store(true, Ordering::Relaxed);
+    pub(super) fn stop_thumbs_except(&self, wanted: &[&Path]) {
+        for (path, load) in &self.thumb_loads {
+            if !wanted.contains(&path.as_ref()) {
+                load.stop.store(true, Ordering::Relaxed);
+            }
         }
-        self.thumb_loads.clear();
     }
 }
 
@@ -607,9 +586,14 @@ impl StorageView {
             .clamp(1, active_group.members.len().saturating_sub(1));
         self.duplicates.selected_candidate = candidate_ix;
 
-        self.pump_loupe_thumb(&active_group.keeper.path, window, cx);
-        if let Some(cand) = active_group.members.get(candidate_ix) {
-            self.pump_loupe_thumb(&cand.path, window, cx);
+        let candidate = active_group.members.get(candidate_ix);
+        let compared: Vec<&Path> = std::iter::once(&active_group.keeper)
+            .chain(candidate)
+            .map(|member| member.path.as_path())
+            .collect();
+        self.duplicates.stop_thumbs_except(&compared);
+        for path in compared {
+            self.load_loupe_thumb(path, window, cx);
         }
 
         let summary_strip =
@@ -949,8 +933,8 @@ impl StorageView {
             .into_any_element()
     }
 
-    fn pump_loupe_thumb(&mut self, path: &Path, window: &Window, cx: &mut Context<Self>) {
-        if !path.is_absolute() {
+    fn load_loupe_thumb(&mut self, path: &Path, window: &Window, cx: &mut Context<Self>) {
+        if !path.is_absolute() || self.duplicates.thumb_loads.len() >= LOUPE_THUMB_LOADS {
             return;
         }
         let path_arc: Arc<Path> = path.into();
@@ -1020,9 +1004,8 @@ impl StorageView {
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let summary_text: SharedString = format!(
-            "{} {} · {} redundant · {} reclaimable",
-            crate::explorer_panel::grouped(group_count),
-            if group_count == 1 { "group" } else { "groups" },
+            "{} · {} redundant · {} reclaimable",
+            crate::explorer_panel::counted(group_count as u64, "group"),
             crate::explorer_panel::grouped(redundant_count),
             format_size(reclaimable),
         )
@@ -1315,8 +1298,11 @@ fn file_ext(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, ElementId, TestAppContext};
+    use gpui_kit::{AppContext as _, Context, ElementId, TestAppContext};
+    use std::sync::atomic::Ordering;
 
+    use crate::commands::params::StorageTabArg;
+    use crate::stage::storage::StorageView;
     use crate::stage::storage::tests::Dashboard;
     use crate::state::{DeleteVerb, FileOpRequest};
     use crate::testing::{Indexed, along, node_at, picture_larger_as_png_than_as_jpeg};
@@ -1332,6 +1318,23 @@ mod tests {
                 ("wave_1.jpg", along(2, 3, 0.99)),
             ],
         );
+        dashboard.click_tab(cx, 3);
+        dashboard
+    }
+
+    fn four_pairs(cx: &mut TestAppContext) -> Dashboard {
+        let names: Vec<[String; 2]> = (0..4)
+            .map(|pair| [format!("pair_{pair}_a.png"), format!("pair_{pair}_b.jpg")])
+            .collect();
+        let files: Vec<_> = names
+            .iter()
+            .enumerate()
+            .flat_map(|(pair, [keeper, copy])| {
+                [(keeper, 1.0), (copy, 0.99)]
+                    .map(|(name, share)| (name.as_str(), along(2 * pair, 2 * pair + 1, share)))
+            })
+            .collect();
+        let dashboard = Dashboard::open(cx, &files);
         dashboard.click_tab(cx, 3);
         dashboard
     }
@@ -1383,19 +1386,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn trashing_copies_one_by_one_keeps_the_place_in_the_review(cx: &mut TestAppContext) {
-        let names: Vec<[String; 2]> = (0..4)
-            .map(|pair| [format!("pair_{pair}_a.png"), format!("pair_{pair}_b.jpg")])
-            .collect();
-        let files: Vec<_> = names
-            .iter()
-            .enumerate()
-            .flat_map(|(pair, [keeper, copy])| {
-                [(keeper, 1.0), (copy, 0.99)]
-                    .map(|(name, share)| (name.as_str(), along(2 * pair, 2 * pair + 1, share)))
-            })
-            .collect();
-        let dashboard = Dashboard::open(cx, &files);
-        dashboard.click_tab(cx, 3);
+        let dashboard = four_pairs(cx);
         let reviewed = |cx: &mut TestAppContext| {
             dashboard.update(cx, |storage, _| {
                 let duplicates = &storage.duplicates;
@@ -1426,6 +1417,69 @@ mod tests {
         for _ in 0..3 {
             dashboard.settle(cx);
             assert_eq!(reviewed(cx).as_ref(), Some(&next), "once it is gone");
+        }
+    }
+
+    fn previews_reading_and_stopped(dashboard: &Dashboard, cx: &mut TestAppContext) -> [usize; 2] {
+        dashboard.update(cx, |storage, _| {
+            let loads = storage.duplicates.thumb_loads.values();
+            let stopped = loads.filter(|load| load.stop.load(Ordering::Relaxed));
+            [storage.duplicates.thumb_loads.len(), stopped.count()]
+        })
+    }
+
+    fn review(dashboard: &Dashboard, cx: &mut TestAppContext, group: usize) {
+        dashboard.update(cx, |storage, cx| {
+            storage.duplicates.selected_group = group;
+            cx.notify();
+        });
+        dashboard.draw(cx);
+    }
+
+    #[gpui_kit::test]
+    fn four_previews_read_at_once_and_those_of_other_groups_stop(cx: &mut TestAppContext) {
+        let dashboard = four_pairs(cx);
+        for (group, expected) in [(1, [2, 0]), (2, [4, 2]), (3, [4, 4])] {
+            review(&dashboard, cx, group);
+            let previews = previews_reading_and_stopped(&dashboard, cx);
+            assert_eq!(previews, expected, "group {group}");
+        }
+        dashboard.settle(cx);
+        cx.run_until_parked();
+        assert_eq!(previews_reading_and_stopped(&dashboard, cx), [0, 0]);
+        dashboard.update(cx, |storage, _| {
+            let duplicates = &mut storage.duplicates;
+            for member in &duplicates.groups[3].members {
+                let path = member.path.as_path().into();
+                assert!(duplicates.thumbs.get(&path).is_some(), "the group in view");
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn previews_stop_once_the_tab_is_left(cx: &mut TestAppContext) {
+        type Leave = fn(&mut StorageView, &mut Context<StorageView>);
+        let ways: [(&str, Leave); 2] = [
+            ("another view", |storage, cx| storage.on_hidden(cx)),
+            ("another tab", |storage, cx| {
+                storage.set_tab_from_arg(StorageTabArg::TopFiles, cx);
+            }),
+        ];
+        let dashboard = four_pairs(cx);
+        for (group, (way, leave)) in (1..).zip(ways) {
+            review(&dashboard, cx, group);
+            assert_eq!(
+                previews_reading_and_stopped(&dashboard, cx),
+                [2, 0],
+                "{way}"
+            );
+            dashboard.update(cx, leave);
+            assert_eq!(
+                previews_reading_and_stopped(&dashboard, cx),
+                [2, 2],
+                "{way}"
+            );
+            cx.run_until_parked();
         }
     }
 
@@ -1719,7 +1773,7 @@ mod tests {
         })
         .unwrap();
         cx.read_entity(&view, |v, cx| {
-            let storage = v.stage().read(cx).storage().read(cx);
+            let storage = v.stage_entity().read(cx).storage().read(cx);
             assert_eq!(storage.focused_index, Some(0));
         });
         cx.run_until_parked();

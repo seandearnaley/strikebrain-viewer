@@ -29,7 +29,7 @@ pub(super) const SLOW_SCAN: Duration = Duration::from_millis(200);
 impl AppState {
     /// A slow operation's actual phase, folder and discovery count.
     pub(crate) fn folder_activity(&self) -> Option<SharedString> {
-        if let Some(delete_label) = self.active_delete_activity() {
+        if let Some(delete_label) = self.active_delete_activity_for(None) {
             return Some(delete_label);
         }
         let Some((folder, activity)) = self

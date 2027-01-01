@@ -910,6 +910,11 @@ pub(crate) fn family_label(family: &str) -> SharedString {
         "radar" | "radar-beta" => "Radar",
         "treemap" | "treemap-beta" => "Treemap",
         "zenuml" => "ZenUML",
+        "usecase" => "Use Case",
+        "eventmodeling" => "Event Modeling",
+        "treeview" => "Tree View",
+        "agentflow" => "Agent Flow",
+        "json" => "JSON",
         "" => "Diagram",
         other => {
             let mut chars = other.chars();
@@ -1503,6 +1508,11 @@ mod tests {
         assert_eq!(family_label("er"), "ER Diagram");
         assert_eq!(family_label("pie"), "Pie Chart");
         assert_eq!(family_label("gitGraph"), "Git Graph");
+        assert_eq!(family_label("usecase"), "Use Case");
+        assert_eq!(family_label("eventmodeling"), "Event Modeling");
+        assert_eq!(family_label("treeView"), "Tree View");
+        assert_eq!(family_label("agentflow"), "Agent Flow");
+        assert_eq!(family_label("json"), "JSON");
         assert_eq!(family_label("custom"), "Custom");
         assert_eq!(family_label(""), "Diagram");
     }

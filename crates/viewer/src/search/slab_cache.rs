@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
 use explorer::KindFilter;
@@ -28,20 +27,9 @@ struct FileStamp {
 
 impl FileStamp {
     fn from_meta(meta: &fs::Metadata) -> Self {
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| match t.duration_since(UNIX_EPOCH) {
-                Ok(since) => i128::try_from(since.as_nanos()).ok(),
-                Err(before) => i128::try_from(before.duration().as_nanos())
-                    .ok()
-                    .map(|n| -n),
-            })
-            .and_then(|n| i64::try_from(n).ok())
-            .unwrap_or(0);
         Self {
             len: meta.len(),
-            mtime_ns,
+            mtime_ns: index::file_stamp(meta),
         }
     }
 

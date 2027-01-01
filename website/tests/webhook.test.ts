@@ -18,7 +18,7 @@ const delivery = {
     full_name: "seandearnaley/strikebrain-viewer",
   },
   release: {
-    tag_name: "v0.18.0",
+    tag_name: "v0.20.0",
     draft: false,
     prerelease: false,
     name: "Viewer ⚡",
@@ -43,7 +43,7 @@ const send = async ({
   event = "release",
   signed = signature(body),
   env = { GITHUB_RELEASE_WEBHOOK_SECRET: key },
-  versions = ["0.18.0"],
+  versions = ["0.20.0"],
   fail = false,
 }: {
   body?: string;
@@ -96,7 +96,7 @@ await test("Only a signed publication or promotion refreshes the homepage", asyn
     { action: "deleted" },
     { release: { ...delivery.release, prerelease: true } },
     { release: { ...delivery.release, draft: true } },
-    { release: { ...delivery.release, tag_name: "v0.18.0-beta.1" } },
+    { release: { ...delivery.release, tag_name: "v0.20.0-beta.1" } },
   ];
   assert.deepEqual(
     await Promise.all(
@@ -133,7 +133,7 @@ await test("Reject invalid deliveries before contacting GitHub or touching the c
 });
 
 await test("Wait for the tag to be latest and report failures for redelivery", async () => {
-  assert.deepEqual(await send({ versions: ["0.17.0", "0.18.0"] }), [200, 2, 1]);
-  assert.deepEqual(await send({ versions: ["0.19.0"] }), [503, 3, 0]);
+  assert.deepEqual(await send({ versions: ["0.19.1", "0.20.0"] }), [200, 2, 1]);
+  assert.deepEqual(await send({ versions: ["0.21.0"] }), [503, 3, 0]);
   assert.deepEqual(await send({ fail: true }), [503, 1, 1]);
 });

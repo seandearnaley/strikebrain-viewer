@@ -18,7 +18,7 @@ CI builds and tests macOS on Apple silicon and Windows and Linux on x86-64.
 
 ## Settled decisions
 
-1. **GPUI through GPUI Kit.** `gpui-kit = "=1.0.0"`. The explorer tree is built directly on GPUI's `uniform_list`, not the Kit's `Tree`.
+1. **GPUI through GPUI Kit.** `gpui-kit = "=1.1.0"`. The explorer tree is built directly on GPUI's `uniform_list`, not the Kit's `Tree`.
 2. **The stage shows folders, files and the gallery.** Opening a folder lists its immediate children in display order. Opening a file fills the pane. The gallery groups checked files, and ← and → in the file view move through that selection; see [Stage](#stage) and [Gallery](#gallery).
 3. **Space depends on focus.** It toggles a checkbox in the tree, controls playback in the audio and video players and starts presentation on other files.
 4. **Filter terms are ANDed.** Each include term must occur in the file name or in an ancestor folder name.
@@ -29,8 +29,8 @@ CI builds and tests macOS on Apple silicon and Windows and Linux on x86-64.
 | Piece | Version | Notes |
 | --- | --- | --- |
 | Rust | 1.100.1, edition 2024 | Pinned in `rust-toolchain.toml` with `rustfmt` and `clippy`. |
-| `gpui-kit` | `=1.0.0` | Feature `syntect`. Dev-dependency adds `test-support` at the same version. Re-exports GPUI (`gpui 0.3.0`). |
-| `ignore` | 0.4 | Parallel directory walk with `.gitignore` rules. |
+| `gpui-kit` | `=1.1.0` | Feature `syntect`. Dev-dependency adds `test-support` at the same version. Re-exports GPUI (`gpui 0.3.0`). |
+| `ignore` | 0.4 | Matches names against `.gitignore` rules. |
 | `memchr` | latest | Substring search for the filter. |
 | `fixedbitset` | 0.5 | Selection, expansion and visibility sets. |
 | `icu_collator` | 2 | Natural, case-insensitive name order. Matches brainstrike's `Intl.Collator(undefined, { numeric: true, sensitivity: "base" })`. |
@@ -120,10 +120,10 @@ Ids are stable for the life of one `Tree`. Sorting never changes them. A rescan 
 
 ### Scan
 
-- `ignore::WalkBuilder` in parallel mode, off the UI thread.
-- Default rules: honour `.gitignore`, `.ignore` and global git excludes; show dotfiles; never follow symlinks; always skip `.git` and `.DS_Store`.
+- Several threads list folders, off the UI thread. Each folder is listed once, and the ignore files in the listing are read once.
+- Default rules: honour `.gitignore`, `.ignore` and global git excludes; show dotfiles; never follow symlinks; always skip `.git` and `.DS_Store`. An ignore file that is not a regular file, or is over 1 MiB, has no rules.
 - "Show ignored" rescans with the ignore rules off. `.git` and `.DS_Store` stay skipped.
-- File size comes from the walker's metadata call.
+- File size comes from each file's metadata.
 - A folder that cannot be read becomes a node of kind `Unreadable`. A symlink is a leaf, whatever it points to.
 - A regular file scans as a tree of one node, the file with its size (`Tree::file`): a file opened on its own. A root that is a FIFO, a socket or a device is an error.
 - Refresh rescans every folder, each on its own, with the current rules.
@@ -154,7 +154,7 @@ Input: the query string and a kind (`All`, `Images`, `Audio`, `Video`, `Text`).
 Query grammar, as in brainstrike:
 
 - Split on whitespace. A term starting with `-` and longer than one character is an exclude term. Every other term is an include term.
-- Terms match individual names as lowercase substrings. A matching folder supplies that term to all descendants.
+- Terms match individual names as lowercase substrings, with accents composed, so either form of `é` matches the other. A matching folder supplies that term to all descendants.
 
 Rules:
 
@@ -648,7 +648,7 @@ Milestone 9 is built (2026-11-26), with the final review's fixes; the sections a
 - **Linux.** An installation from the `.deb` is found by its path, `/usr/bin/strikebrain-viewer`. Its `.deb` is offered as soon as it downloads, the digest its only check, and is hashed again at the click, then opened with GPUI's `open_with_system`, which runs `xdg-open`: what opens is the desktop's default for a `.deb`, a software installer, an archive manager or nothing, and GPUI only logs a failure to start `xdg-open` and never reads its exit status. A `.deb` no longer the release's is removed; an alert says why, and the release page opens.
 - **An install that fails** after the update's button is pressed is never silent: the alert "Couldn't install the update" gives the reason, and the release page opens, or the file to install from. It answers a manual check asked for meanwhile too. The next attempt waits as after any failure. The string is the one this milestone added beyond its Copy, approved by Sean on 2026-11-26.
 - **The release page** opens only at an address `download::allowed` passes, `https` or plain `http` to this machine: a feed's page anywhere else never opens, and Install Update says so in that alert.
-- **The bar and More.** The update button's accessible name is its text; the version is its tooltip and accessible description. With nothing open, More leaves out the explorer's commands, which would act on nothing; it hides with the explorer, so the update commands are out of reach there while the explorer is hidden (see Risks).
+- **The bar and More.** The update button's accessible name is its text; the version is its tooltip and accessible description. With nothing open, More leaves out the explorer's commands, which would act on nothing; it hides with the explorer, and the Command Palette still reaches the update commands then.
 - **Development builds** are installed by the release page: on macOS a bare executable, or a bundle without a Team ID; on Windows an unsigned executable; on Linux anything but `/usr/bin/strikebrain-viewer`. They never install over themselves.
 - **Saved state.** `check_updates` and `last_update_check` (seconds since the Unix epoch of the last check that found the app up to date). A window without an updater saves them as they were.
 - **The check by hand** cannot offer the dry run's own disk image as a newer version, as this section planned: the staged app's version must be the release's. The app it updates is a build of this source marked older, signed with the Developer ID; AGENTS.md has the steps. Done on 2026-11-26 with the dry run of `4b92998`. The trial app, marked 0.1.1, checked the local feed 5 s after launch, then downloaded 0.1.2 and staged it beside itself. With one byte added to the staged copy's `AppIcon.icns`, Restart to Update showed "Couldn't install the update" with codesign's reason ("a sealed resource is missing or invalid"), opened the disk image and left the installed app as it was. Check for Updates… then staged a fresh copy, and Restart to Update swapped it in and relaunched the app: About said 0.1.2, and `/Applications` held no `.Strikebrain Viewer.update`. macOS's privacy log held no request for a folder and no prompt. Its only entries for the app were the input-monitoring checks every launch makes, which the M8 check's trace shows too, before the updater, and the screen captures of the tool that drove the check.
@@ -777,7 +777,7 @@ Each is set up with its signature, doc comment and failing tests. Sean writes th
 - **Updates: known gaps** (milestone 9, left by the final review).
   - macOS: the requirement names Apple's anchor, the identifier and the Team ID in the signing certificate's subject, not the Developer ID certificates' own fields; Gatekeeper's assessment, which a notarized Developer ID app passes, stands in for them. A bundle the person cannot write, such as one another user installed, is updated through the disk image. `hdiutil attach -mountpoint` and `hdiutil detach` print a deprecation warning on macOS 27, naming `diskutil image`; they still work, and stay while the app supports macOS 11. GPUI's restart only logs a failure to start its relaunch script: the new bundle is then in place, and the old app keeps running with nothing said.
   - Windows: the publisher is the certificate's subject alone, so an Artifact Signing identity validated again under a changed subject makes every installed copy refuse every later update, silently for automatic checks, until it is reinstalled by hand. Every silent install relaunches the app, an administrator's deployment too. A PowerShell that fails, or one in Constrained Language Mode, sends the update to the release page. An install made with Run as administrator is updated per user, by an installer started without elevation. A launcher whose job object kills its processes on close could end the installer as the app quits, as it could GPUI's own restart.
-  - Everywhere: every tool the updater runs has a time limit, 15 s to 2 min, and is ended when it passes. Proxies come from environment variables only. An offer not used leaves its staged copy (macOS) and its cache files until the next update's staging removes them, and is offered again from them at the next launch, once their digest, and on macOS the staged copy's signature, have been checked again. While an update is ready no check runs, so a newer release is found only once the offer is used or the app quits. Off macOS, More hides with the explorer, and there is no menu bar, so the update commands are out of reach while the explorer is hidden. Only macOS checks the version inside the update; the Windows installer and the `.deb` are trusted to hold the release's.
+  - Everywhere: every tool the updater runs has a time limit, 15 s to 2 min, and is ended when it passes. Proxies come from environment variables only. An offer not used leaves its staged copy (macOS) and its cache files until the next update's staging removes them, and is offered again from them at the next launch, once their digest, and on macOS the staged copy's signature, have been checked again. While an update is ready no check runs, so a newer release is found only once the offer is used or the app quits. Only macOS checks the version inside the update; the Windows installer and the `.deb` are trusted to hold the release's.
 - **The bar on Windows and Linux** (milestone 8). The Kit's caption buttons on Windows are checked only on GitHub's runner. Where a Linux desktop draws its own title bar, the window has two bars, the system's and the app's, where macOS and Windows have one.
 
 ## References

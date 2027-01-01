@@ -162,6 +162,43 @@ fn command_f_in_markdown_view_finds_and_scrolls_matches(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn a_match_in_markdown_stays_the_current_one_as_the_search_narrows(cx: &mut TestAppContext) {
+    let notes = "lamp\n\nlamp\n\nlantern\n\nlamp\n\nlantern at sea\n";
+    let dir = folder(&[("notes.md", notes)]);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let file = node(cx, &view, "notes.md");
+    click(cx, handle, row(file));
+    click(cx, handle, "stage");
+    press(cx, handle, "secondary-f");
+    let count = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let count = w.try_find("stage-find-count")?;
+            count.label().map(str::to_owned)
+        })
+        .unwrap()
+    };
+    let typed = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.input(text, cx);
+        })
+        .unwrap();
+        count(cx)
+    };
+    assert_eq!(typed(cx, "la").as_deref(), Some("1 of 5"));
+    for _ in 0..3 {
+        press(cx, handle, "enter");
+    }
+    assert_eq!(count(cx).as_deref(), Some("4 of 5"));
+    assert_eq!(typed(cx, "n").as_deref(), Some("2 of 2"), "the next one");
+    press(cx, handle, "backspace");
+    assert_eq!(count(cx).as_deref(), Some("5 of 5"), "the same place");
+    assert_eq!(typed(cx, "mp").as_deref(), Some("1 of 3"), "from the top");
+}
+
+#[gpui_kit::test]
 fn shortcut_routing_keeps_sidebar_filter_and_in_file_find_distinct(cx: &mut TestAppContext) {
     let dir = folder(&[("notes.md", "# Notes\n\nhello world\n")]);
     image::RgbImage::from_pixel(16, 16, image::Rgb([10, 120, 200]))
