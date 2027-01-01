@@ -17,6 +17,7 @@ January 1, 2027. Baseline `257c226`, release `0.20.0`. The review read every cra
 | STR-214 | Commands, MCP and state | `STRIKEBRAIN_VIEWER_MCP` set for one run is no longer saved. `STRIKEBRAIN_VIEWER_STATE` also moves the shortcuts, command history and MCP instance file. Copies of the app merge their shortcuts and history. The MCP server survives a failed accept, times out slow requests, and reports offline states truthfully; index commands that do nothing say so. The shortcut recorder takes Esc and chords. Replacing a shortcut cannot unbind a fixed one. |
 | STR-215 | Storage, Atlas and search page | Deleted files leave By Topic and Compare at once. "Unindexed" counts files folded into a group. Duplicate previews read four at a time and stop when the view is left. Tabs and charts opened by a command behave as when clicked. Deleting a result while another is open keeps the groups and selection right. Counts of one are singular. |
 | STR-216 | Audio, video and metadata | MP4 frame rates come from the frames, not one sample. HE-AAC in MP4 plays at the right speed. Slices of very long sounds work, and large videos with no stated length have sound. Large RAW files show their details. Nikon's name is not doubled, and exposures of 0.3 s to 1 s read correctly. Cached waveform thumbnails keep their length. |
+| STR-217 | Local servers | The MCP token and the model server's key are each 32 bytes from the system's secure random source; they came from `RandomState`, the process id and the time. Without that source the server does not start. Decided after the review, in a pull request of its own. |
 
 ## For review
 
@@ -26,7 +27,6 @@ Nothing here was changed. Each needs a decision, another platform, or a change o
 
 | Finding | Location | Decision / next step |
 | --- | --- | --- |
-| **The MCP token and the model server's key are not made by a cryptographic generator.** They come from `RandomState`, the process id and the time; [SECURITY.md](../SECURITY.md) says 256 random bits. | [http.rs](../../crates/viewer/src/mcp/http.rs), [llama.rs](../../crates/viewer/src/search/backend/llama.rs) | Take 32 bytes from the system, for example with `getrandom`. |
 | **Near-duplicate photos, sounds and videos go to the Trash on similarity alone**, with size and date unchanged since indexing. Only text is compared byte for byte. | [duplicates.rs](../../crates/viewer/src/stage/storage/duplicates.rs) | Decide whether media need a stronger check, or wording that says "similar". They can be restored from the Trash. |
 | **An agent with the UI-Control tier can delete a concept or a Smart View and turn off update checks.** | [dispatch.rs](../../crates/viewer/src/commands/dispatch.rs) | Decide whether these belong to a higher tier. |
 | **The tree follows a linked ignore file and Storage does not**, so they can disagree about what is ignored. [SECURITY.md](../SECURITY.md) and a security test hold Storage to it. | [rules.rs](../../crates/explorer/src/scan/rules.rs) | Choose one. Git follows no linked `.gitignore`. |

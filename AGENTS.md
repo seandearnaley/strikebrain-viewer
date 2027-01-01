@@ -34,7 +34,7 @@ Historical and milestone-level feature design lives in `docs/superpowers/specs/2
 | Format, spelling, workflows and Clippy (the pre-commit hook) | `just lint` |
 | Apply rustfmt and Clippy fixes | `just fix` |
 | Engine coverage; fails under 90% of lines | `just cov` |
-| Line coverage report for viewer's non-UI logic (`audio`, `commands`, `file_ops`, `mcp`, `metadata`, `pdf`, `persist`, `search`, `update`, `video`); not part of `check` | `just cov-viewer` |
+| Line coverage report for viewer's non-UI logic (`audio`, `commands`, `file_ops`, `mcp`, `metadata`, `pdf`, `persist`, `search`, `secret`, `update`, `video`); not part of `check` | `just cov-viewer` |
 | Mutation testing over engine and non-UI viewer logic (`.cargo/mutants.toml`); not part of `check` | `just mutants [args]` |
 | Engine benchmarks against the budgets; not part of `check` (`EXPLORER_SCAN_ROOT=<large folder>` adds real scans) | `just bench [group]` |
 | Balanced (Q8) against Full (BF16) in retrieval quality and speed, on a store holding both; not part of `check` | `just bench-models <store>` |

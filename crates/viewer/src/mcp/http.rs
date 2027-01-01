@@ -1,19 +1,18 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 use super::protocol::{JsonRpcRequest, JsonRpcResponse};
 use crate::persist::{StateStore, temporary_beside};
+use crate::secret;
 
 pub const MCP_INSTANCE_VAR: &str = "STRIKEBRAIN_VIEWER_MCP_INSTANCE";
 
@@ -25,8 +24,6 @@ const HEADER_READ_DEADLINE: Duration = Duration::from_secs(5);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const ACCEPT_POLL_MS: Duration = Duration::from_millis(80);
 const ACCEPT_GIVE_UP: Duration = Duration::from_secs(30);
-
-static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct InstanceInfo {
@@ -88,7 +85,7 @@ impl LoopbackMcpServer {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
-        let token = generate_bearer_token();
+        let token = secret::generate()?;
 
         if let Some(ref path) = instance_path {
             write_instance_file(
@@ -550,20 +547,6 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn generate_bearer_token() -> String {
-    let mut hasher = Sha256::new();
-    for _ in 0..4 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed));
-        hasher.update(h.finish().to_le_bytes());
-    }
-    hasher.update(std::process::id().to_le_bytes());
-    if let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) {
-        hasher.update(since.as_nanos().to_le_bytes());
-    }
-    hex::encode(hasher.finalize())
-}
-
 fn write_instance_file(path: &Path, info: &InstanceInfo) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -660,6 +643,22 @@ mod tests {
 
         drop(server);
         assert!(!inst_path.exists());
+    }
+
+    #[test]
+    fn a_server_takes_its_own_token_and_refuses_any_other() {
+        let start =
+            || LoopbackMcpServer::start(None, "read_only".to_owned(), Arc::new(|_| None)).unwrap();
+        let (server, other) = (start(), start());
+        let status = |authorization: &str| {
+            let health = format!("http://127.0.0.1:{}/health", server.port());
+            let request = local_client().get(health);
+            let reply = request.header("Authorization", authorization).call();
+            reply.unwrap().status().as_u16()
+        };
+        assert_eq!(status(&format!("Bearer {}", server.token())), 200);
+        assert_eq!(status(&format!("Bearer {}", other.token())), 401);
+        assert_eq!(status("Bearer "), 401);
     }
 
     #[test]
