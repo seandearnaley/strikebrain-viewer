@@ -224,7 +224,7 @@ fn toggle_full_screen_fills_the_screen_and_comes_back(cx: &mut TestAppContext) {
     assert!(!fullscreen(cx));
 }
 
-fn appearance_checks(cx: &mut TestAppContext) -> Vec<(String, bool)> {
+pub(crate) fn appearance_checks(cx: &mut TestAppContext) -> Vec<(String, bool)> {
     let menus = cx.update(|cx| cx.get_menus().unwrap_or_default());
     menus
         .iter()
@@ -256,13 +256,10 @@ fn appearance_switches_between_system_light_and_dark_and_persists(cx: &mut TestA
     let store = StateStore::at(dir.path().join("state.json"));
     let opening =
         cx.update(|cx| open_main_window(Vec::new(), Some(store.clone()), false, false, cx));
-    let (handle, view) = crate::finish_open(cx, opening).unwrap();
+    let (handle, _) = crate::finish_open(cx, opening).unwrap();
     cx.run_until_parked();
 
-    assert_eq!(
-        cx.update(|cx| view.read(cx).appearance()),
-        Appearance::System
-    );
+    assert_eq!(cx.update(|cx| Appearance::current(cx)), Appearance::System);
     assert_eq!(
         appearance_checks(cx),
         vec![
@@ -273,7 +270,7 @@ fn appearance_switches_between_system_light_and_dark_and_persists(cx: &mut TestA
     );
 
     choose(cx, handle, "viewer::AppearanceDark");
-    assert_eq!(cx.update(|cx| view.read(cx).appearance()), Appearance::Dark);
+    assert_eq!(cx.update(|cx| Appearance::current(cx)), Appearance::Dark);
     assert!(cx.update(|cx| cx.theme().is_dark()));
     assert_eq!(
         appearance_checks(cx),
@@ -291,26 +288,17 @@ fn appearance_switches_between_system_light_and_dark_and_persists(cx: &mut TestA
     // Reopening from the same store restores Dark appearance immediately.
     let opening2 =
         cx.update(|cx| open_main_window(Vec::new(), Some(store.clone()), false, false, cx));
-    let (reopened, view2) = crate::finish_open(cx, opening2).unwrap();
+    let (reopened, _) = crate::finish_open(cx, opening2).unwrap();
     cx.run_until_parked();
-    assert_eq!(
-        cx.update(|cx| view2.read(cx).appearance()),
-        Appearance::Dark
-    );
+    assert_eq!(cx.update(|cx| Appearance::current(cx)), Appearance::Dark);
     assert!(cx.update(|cx| cx.theme().is_dark()));
 
     choose(cx, reopened, "viewer::AppearanceLight");
-    assert_eq!(
-        cx.update(|cx| view2.read(cx).appearance()),
-        Appearance::Light
-    );
+    assert_eq!(cx.update(|cx| Appearance::current(cx)), Appearance::Light);
     assert!(!cx.update(|cx| cx.theme().is_dark()));
 
     choose(cx, reopened, "viewer::AppearanceSystem");
-    assert_eq!(
-        cx.update(|cx| view2.read(cx).appearance()),
-        Appearance::System
-    );
+    assert_eq!(cx.update(|cx| Appearance::current(cx)), Appearance::System);
 }
 
 #[gpui_kit::test]

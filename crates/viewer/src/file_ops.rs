@@ -649,7 +649,7 @@ pub(crate) fn move_entries(
 
 pub(crate) fn rename_entry(path: &Path, new_name: &str) -> Result<RenameOutcome, FileOpError> {
     let valid = validate_entry_name(new_name)?;
-    let src_meta = fs::symlink_metadata(path).map_err(|err| map_io_error(path, &err))?;
+    fs::symlink_metadata(path).map_err(|err| map_io_error(path, &err))?;
     let Some(parent) = path.parent() else {
         return Err(FileOpError::InvalidName(
             "Cannot rename a filesystem root".to_owned(),
@@ -666,7 +666,7 @@ pub(crate) fn rename_entry(path: &Path, new_name: &str) -> Result<RenameOutcome,
             },
         });
     }
-    if path_exists_no_follow(&target) && !is_case_only_same_entry(path, &src_meta, &target) {
+    if rename_collides(path, &target) {
         return Err(FileOpError::AlreadyExists(target));
     }
     fs::rename(path, &target).map_err(|err| map_io_error(path, &err))?;
@@ -946,7 +946,11 @@ fn same_directory(parent: Option<&Path>, dest_dir: &Path) -> bool {
     }
 }
 
-pub(super) fn is_case_only_same_entry(src: &Path, src_meta: &fs::Metadata, dst: &Path) -> bool {
+pub(crate) fn rename_collides(path: &Path, target: &Path) -> bool {
+    path_exists_no_follow(target) && !is_case_only_same_entry(path, target)
+}
+
+fn is_case_only_same_entry(src: &Path, dst: &Path) -> bool {
     let (Some(src_name), Some(dst_name)) = (src.file_name(), dst.file_name()) else {
         return false;
     };
@@ -957,13 +961,13 @@ pub(super) fn is_case_only_same_entry(src: &Path, src_meta: &fs::Metadata, dst: 
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        fs::symlink_metadata(dst).is_ok_and(|dst_meta| {
-            src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino()
-        })
+        match (fs::symlink_metadata(src), fs::symlink_metadata(dst)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
     }
     #[cfg(windows)]
     {
-        let _ = src_meta;
         match (explorer::canonical(src), explorer::canonical(dst)) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
@@ -971,7 +975,6 @@ pub(super) fn is_case_only_same_entry(src: &Path, src_meta: &fs::Metadata, dst: 
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = src_meta;
         false
     }
 }

@@ -24,7 +24,9 @@ use gpui_kit::{
 
 use super::charts::{ClearFilterFn, empty_chart, share_pct};
 use super::treemap;
-use super::{IndexedFiles, NoFiles, StorageView, drop_in_background, file_name, render_no_files};
+use super::{
+    IndexedFiles, NoFiles, StorageView, drop_in_background, file_name, is_left, render_no_files,
+};
 use crate::row::file_icon;
 use crate::search::graph::cluster_topics;
 use crate::search::slab::CentroidItem;
@@ -122,6 +124,7 @@ pub(super) fn build_topic_tiles(
     focus: StorageId,
     metric: SizeMetric,
     centroids: &[CentroidItem],
+    deleted: &[PathBuf],
 ) -> Vec<TopicTile> {
     let scope_total = slice.size(report, focus).get(metric);
     let report_files = collect_scope_files(report, slice, focus, metric);
@@ -138,6 +141,7 @@ pub(super) fn build_topic_tiles(
                         .path
                         .parent()
                         .is_some_and(|dir| group_dirs.contains_key(dir))
+                    && is_left(&item.path, deleted)
             }
         })
         .cloned()
@@ -196,6 +200,7 @@ pub(super) fn build_topic_tiles(
     });
 
     if remaining_budget > 0 {
+        let folded = folded_unassigned(&report_files, &group_dirs, &assigned_paths);
         let mut unindexed_files: Vec<TopicFileEntry> = report_files
             .into_iter()
             .filter(|(path, _)| !assigned_paths.contains(path))
@@ -206,7 +211,7 @@ pub(super) fn build_topic_tiles(
             })
             .collect();
         unindexed_files.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
-        let file_count = unindexed_files.len();
+        let file_count = unindexed_files.len() + folded;
         tiles.push(TopicTile {
             id: 0,
             label: "Unindexed".into(),
@@ -239,7 +244,7 @@ fn assign_topic_bytes(
     size: u64,
     metric: SizeMetric,
     report_files: &HashMap<PathBuf, u64>,
-    group_dirs: &HashMap<PathBuf, bool>,
+    group_dirs: &HashMap<PathBuf, u64>,
     remaining_budget: &mut u64,
 ) -> u64 {
     if let Some(&reported) = report_files.get(path) {
@@ -248,18 +253,32 @@ fn assign_topic_bytes(
         return capped;
     }
     let resolved = resolve_grouped_file_bytes(path, size, metric);
-    let counted_in_slice = path
-        .parent()
-        .and_then(|dir| group_dirs.get(dir))
-        .copied()
-        .unwrap_or(false);
-    if counted_in_slice {
+    if files_counted_beside(path, group_dirs) > 0 {
         let capped = resolved.min(*remaining_budget);
         *remaining_budget = remaining_budget.saturating_sub(capped);
         capped
     } else {
         resolved
     }
+}
+
+fn folded_unassigned(
+    report_files: &HashMap<PathBuf, u64>,
+    group_dirs: &HashMap<PathBuf, u64>,
+    assigned: &HashSet<PathBuf>,
+) -> usize {
+    let folded: u64 = group_dirs.values().sum();
+    let assigned = assigned.iter().filter(|path| {
+        !report_files.contains_key(*path) && files_counted_beside(path, group_dirs) > 0
+    });
+    usize::try_from(folded)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(assigned.count())
+}
+
+fn files_counted_beside(path: &Path, group_dirs: &HashMap<PathBuf, u64>) -> u64 {
+    let counted = path.parent().and_then(|dir| group_dirs.get(dir));
+    counted.copied().unwrap_or(0)
 }
 
 fn collect_scope_files(
@@ -297,17 +316,14 @@ fn collect_file_group_dirs(
     slice: &StorageSlice,
     focus: StorageId,
     metric: SizeMetric,
-) -> HashMap<PathBuf, bool> {
+) -> HashMap<PathBuf, u64> {
     let mut dirs = HashMap::new();
     let mut stack = vec![focus];
     while let Some(id) = stack.pop() {
         let node = report.node(id);
         match node.kind {
             StorageKind::FileGroup if node.size.get(metric) > 0 => {
-                let in_slice = slice.size(report, id).get(metric) > 0;
-                dirs.entry(report.abs_path(id))
-                    .and_modify(|seen| *seen |= in_slice)
-                    .or_insert(in_slice);
+                *dirs.entry(report.abs_path(id)).or_default() += slice.group_files(report, id);
             }
             StorageKind::Dir => {
                 for &child in report.children(id) {
@@ -381,10 +397,12 @@ impl StorageView {
             return;
         }
         let (report, slice, indexed) = (Arc::clone(report), Arc::clone(slice), Arc::clone(indexed));
+        let deleted = self.applied_deleted.clone();
         self.topics.drawing = Some(cx.spawn(async move |this, cx| {
             let tiles = cx
                 .background_spawn(async move {
-                    build_topic_tiles(&report, &slice, key.focus, key.metric, &indexed).into()
+                    build_topic_tiles(&report, &slice, key.focus, key.metric, &indexed, &deleted)
+                        .into()
                 })
                 .await;
             let _alive = this.update(cx, |this, cx| {
@@ -666,15 +684,10 @@ fn render_topic_tile(
 fn topic_tile_meta(tile: &TopicTile, pct: f32) -> SharedString {
     if tile.file_count > 0 {
         format!(
-            "{} · {:.1}% · {} {}",
+            "{} · {:.1}% · {}",
             format_size(tile.bytes),
             pct,
-            crate::explorer_panel::grouped(tile.file_count),
-            if tile.file_count == 1 {
-                "file"
-            } else {
-                "files"
-            }
+            crate::explorer_panel::counted(tile.file_count as u64, "file"),
         )
         .into()
     } else {
@@ -867,7 +880,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use explorer::{HiddenBucket, SizeMetric, StorageFilter, StorageId, scan_storage};
+    use explorer::{HiddenBucket, KindFilter, SizeMetric, StorageFilter, StorageId, scan_storage};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -877,7 +890,7 @@ mod tests {
     use crate::search::MediaKind;
     use crate::search::backend::WIDTH;
     use crate::search::slab::CentroidItem;
-    use crate::state::LibraryChange;
+    use crate::state::{DeleteVerb, LibraryChange};
     use crate::testing::{Indexed, along};
     use crate::{FolderLayout, Session, StageView};
 
@@ -928,7 +941,8 @@ mod tests {
 
         for metric in [SizeMetric::Logical, SizeMetric::Allocated] {
             let scope_total = slice.size(&report, StorageId::ROOT).get(metric);
-            let tiles = build_topic_tiles(&report, &slice, StorageId::ROOT, metric, &centroids);
+            let tiles =
+                build_topic_tiles(&report, &slice, StorageId::ROOT, metric, &centroids, &[]);
             let summed: u64 = tiles.iter().map(|t| t.bytes).sum();
             assert_eq!(summed, scope_total, "metric {metric:?} must conserve 100%");
             assert!(
@@ -947,8 +961,14 @@ mod tests {
         let total = slice
             .size(&report, StorageId::ROOT)
             .get(SizeMetric::Logical);
-        let empty_index =
-            build_topic_tiles(&report, &slice, StorageId::ROOT, SizeMetric::Logical, &[]);
+        let empty_index = build_topic_tiles(
+            &report,
+            &slice,
+            StorageId::ROOT,
+            SizeMetric::Logical,
+            &[],
+            &[],
+        );
         assert_eq!(empty_index.len(), 1);
         assert!(empty_index[0].is_unindexed);
         assert_eq!(empty_index[0].bytes, total);
@@ -1099,6 +1119,87 @@ mod tests {
         );
     }
 
+    #[gpui_kit::test]
+    fn a_deleted_file_leaves_its_topic_before_the_index_forgets_it(cx: &mut TestAppContext) {
+        let names: Vec<String> = (0..20).map(|n| format!("note_{n:02}.txt")).collect();
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), along(0, 1, 1.0)))
+            .collect();
+        let dashboard = Dashboard::open(cx, &files);
+        let gone = dashboard.files.root.join("note_19.txt");
+        let report = dashboard.report(cx);
+        assert_eq!(report.node_for_abs(&gone), None, "folded into a group");
+        dashboard.click(cx, "treemap-by-topic");
+        let in_topics = |cx: &mut TestAppContext| {
+            dashboard.settle(cx);
+            dashboard.update(cx, |storage, _| {
+                let topics = storage.topics.tiles_drawn().iter();
+                let topics = topics.filter(|tile| !tile.is_unindexed);
+                let files = topics.flat_map(|tile| tile.files.iter());
+                let mut names: Vec<_> = files.map(|file| file.name.to_string()).collect();
+                names.sort();
+                names
+            })
+        };
+        assert_eq!(in_topics(cx), names);
+
+        let op = dashboard.state(cx, |state, cx| {
+            state.begin_optimistic_delete(vec![gone.clone()], DeleteVerb::Trash, cx)
+        });
+        assert_eq!(in_topics(cx), names[..19], "as the delete begins");
+
+        fs::remove_file(&gone).unwrap();
+        dashboard.state(cx, |state, cx| {
+            state.commit_optimistic_delete(op, std::slice::from_ref(&gone), &[], cx);
+            state.refresh(cx);
+        });
+        dashboard.update(cx, |storage, cx| storage.rescan_all_for_mutation(1, cx));
+        cx.run_until_parked();
+        assert!(dashboard.update(cx, |storage, _| storage.applied_deleted.is_empty()));
+        assert_eq!(in_topics(cx), names[..19], "once it is gone");
+    }
+
+    #[test]
+    fn the_unindexed_count_covers_files_folded_into_a_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        fs::write(root.join("huge.bin"), vec![0_u8; 200_000]).unwrap();
+        let notes: Vec<_> = (0..20)
+            .map(|n| root.join(format!("note_{n:02}.txt")))
+            .collect();
+        for note in &notes {
+            fs::write(note, vec![b'n'; 128]).unwrap();
+        }
+        let indexed = [0, 18, 19].map(|n| CentroidItem {
+            path: notes[n].clone(),
+            kind: MediaKind::Text,
+            size: 128,
+            modified: 100,
+            centroid: axis_vec(0),
+        });
+        let report = scan_storage(&root, &AtomicBool::new(false), None).unwrap();
+        let (all, text) = (KindFilter::All, KindFilter::Text);
+        let (visible, git) = (Some(HiddenBucket::Visible), Some(HiddenBucket::Git));
+        for (kind, bucket, expected) in [
+            (all, None, Some(18)),
+            (text, None, Some(17)),
+            (text, visible, Some(17)),
+            (all, git, None),
+        ] {
+            let slice = report.slice(&StorageFilter {
+                kind,
+                bucket,
+                ..StorageFilter::default()
+            });
+            let metric = SizeMetric::Logical;
+            let tiles = build_topic_tiles(&report, &slice, StorageId::ROOT, metric, &indexed, &[]);
+            let unindexed = tiles.iter().find(|tile| tile.is_unindexed);
+            let count = unindexed.map(|tile| tile.file_count);
+            assert_eq!(count, expected, "{kind:?} {bucket:?}");
+        }
+    }
+
     #[test]
     fn indexed_files_in_small_file_groups_keep_their_semantic_topic() {
         let dir = tempfile::tempdir().unwrap();
@@ -1125,6 +1226,7 @@ mod tests {
             StorageId::ROOT,
             SizeMetric::Logical,
             &centroids,
+            &[],
         );
         let semantic_bytes: u64 = tiles
             .iter()
@@ -1142,6 +1244,7 @@ mod tests {
             StorageId::ROOT,
             SizeMetric::Logical,
             &centroids[..1],
+            &[],
         );
         assert_eq!(filtered_tiles.len(), 1);
         assert!(!filtered_tiles[0].is_unindexed);
@@ -1153,6 +1256,7 @@ mod tests {
             StorageId::ROOT,
             SizeMetric::Allocated,
             &centroids[..1],
+            &[],
         );
         let expected_alloc =
             explorer::allocated_bytes(&fs::symlink_metadata(&centroids[0].path).unwrap());

@@ -15,13 +15,13 @@ use anyhow::{Context as _, Result, ensure};
 use explorer::{KindFilter, ScanOptions};
 use image::{ImageBuffer, Rgb, RgbImage};
 
+use super::Entry;
 use super::backend::{self, SearchBackend};
 use super::encoder::format_passage;
 use super::hybrid::{self, SearchScope};
 use super::index::{self, Index};
 use super::pack::{self, ModelProfile, SearchSettings};
 use super::results::{Hit, MatchProvenance, Query};
-use super::{Entry, fts};
 
 const DOCS: &[(&str, &str)] = &[
     (
@@ -835,7 +835,7 @@ fn paired_bf16_vs_q8_benchmark_gate() {
             db.upsert_text_for_test(
                 rel,
                 i64::try_from(meta.len()).unwrap(),
-                fts::file_stamp(&meta),
+                index::file_stamp(&meta),
                 body,
             )
             .unwrap();

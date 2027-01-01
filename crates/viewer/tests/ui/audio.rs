@@ -183,6 +183,31 @@ fn audio_file_opens_stage_waveform_player_with_specs_metadata_and_transport_cont
 }
 
 #[gpui_kit::test]
+fn a_slice_of_a_long_recording_is_kept_and_a_slip_of_the_hand_is_not(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let hours = dir.path().join("two_hours.wav");
+    write_sample_wav(&hours, 200, 7_200_000, 50.0, None, None);
+    let folders = Launch::Folders(vec![dir.path().to_path_buf()]);
+    let (handle, view) = open_app_with_session(cx, folders, Session::default());
+    let id = node(cx, &view, "two_hours.wav");
+    click(cx, handle, row(id));
+    cx.run_until_parked();
+    for (seconds, kept) in [(20.0, true), (0.1, false)] {
+        click(cx, handle, "audio-slice-toggle");
+        cx.update_window(handle, |_, window, cx| {
+            let waveform = window.find("audio-waveform").bounds();
+            let from = waveform.center();
+            let along = (waveform.size.width - gpui_kit::px(28.)) * (seconds / 7_200.0);
+            window.drag(from, from + gpui_kit::point(along, gpui_kit::px(0.)), cx);
+            window.render_frame(cx);
+            let found = window.try_find("audio-slice-search").is_some();
+            assert_eq!(found, kept, "{seconds} s");
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn stepping_on_and_straight_back_plays_the_sample_again(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     for name in ["a_kick.wav", "b_snare.wav"] {
@@ -458,6 +483,53 @@ fn a_finished_audition_can_be_heard_again(cx: &mut TestAppContext, handle: AnyWi
     cx.update_window(handle, |_, w, cx| w.click(("search-audition", 0usize), cx))
         .expect("the window is open");
     assert_eq!(shown(cx).as_deref(), Some("Stop audition"));
+}
+
+#[gpui_kit::test]
+fn a_key_on_a_found_sounds_button_stops_it(cx: &mut TestAppContext) {
+    const AUDITION_AFTER_STEERING: usize = 4;
+    let dir = tempfile::tempdir().unwrap();
+    write_sample_wav(
+        &dir.path().join("kick.wav"),
+        48_000,
+        5_000,
+        58.0,
+        None,
+        None,
+    );
+    let folders = Launch::Folders(vec![dir.path().to_path_buf()]);
+    let (handle, view) = open_app_with_session(cx, folders, Session::default());
+    let plays = |cx: &mut TestAppContext| {
+        cx.read_entity(&view, viewer::AppView::stage_probe)
+            .audio_engine_playing()
+    };
+    press(cx, handle, "secondary-k");
+    cx.update_window(handle, |_, w, cx| {
+        w.click("stage-search-input", cx);
+        w.input("kick", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        w.hover(("search-hit", 0usize), cx);
+        w.render_frame(cx);
+        w.click(("search-audition", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(plays(cx));
+    press(cx, handle, "down");
+    cx.update(gpui_kit::App::clear_key_bindings);
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        for _ in 0..AUDITION_AFTER_STEERING {
+            w.focus_next(cx);
+        }
+    })
+    .unwrap();
+    press(cx, handle, "enter");
+    assert!(!plays(cx));
 }
 
 #[gpui_kit::test]

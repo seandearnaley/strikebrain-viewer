@@ -1936,7 +1936,7 @@ mod tests {
 
     use super::*;
     use crate::AppView;
-    use crate::testing::{Indexed, along, click_row, node_at};
+    use crate::testing::{Indexed, along, click_row, node_at, press_and_release};
     use explorer::KindFilter;
 
     /// A folder of `shots` pictures all but alike, whose names sort first,
@@ -1958,7 +1958,7 @@ mod tests {
     /// The folder's gallery, grouped.
     fn open_grouped(cx: &mut TestAppContext, seeded: &Indexed, mode: ResultGrouping) -> Opened {
         let (handle, view) = seeded.open(cx, FolderLayout::Gallery);
-        let gallery = cx.read_entity(&view, |v, cx| v.stage().read(cx).gallery().clone());
+        let gallery = cx.read_entity(&view, |v, cx| v.stage_entity().read(cx).gallery().clone());
         cx.update_window(handle, |_, w, cx| {
             w.render_frame(cx);
             assert!(w.find("gallery-grouping").visible());
@@ -2014,6 +2014,43 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.read_entity(&gallery, |g, _| g.groups.topic(0).unwrap().1));
         assert!(drawn_slots(cx, handle, &gallery).len() < 5);
+    }
+
+    #[gpui_kit::test]
+    fn a_key_on_a_header_closes_or_opens_its_topic_once(cx: &mut TestAppContext) {
+        let (handle, _, gallery) = open_grouped(cx, &seed(3), ResultGrouping::Topics);
+        let closed =
+            |cx: &mut TestAppContext| cx.read_entity(&gallery, |g, _| g.groups.topic(0).unwrap().1);
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click(("gallery-topic-header", 0usize), cx);
+        })
+        .unwrap();
+        assert!(closed(cx));
+        cx.update(App::clear_key_bindings);
+        for (key, closes) in [("enter", false), ("space", true)] {
+            press_and_release(cx, handle, key);
+            assert_eq!(closed(cx), closes, "{key}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_key_on_a_badge_opens_or_closes_its_stack_once(cx: &mut TestAppContext) {
+        const BADGE_AFTER_THE_TOOLBAR: usize = 10;
+        let (handle, _, gallery) = open_grouped(cx, &seed(3), ResultGrouping::Stacks);
+        cx.update(App::clear_key_bindings);
+        cx.update_window(handle, |_, w, cx| {
+            w.focus(&gallery.read(cx).focus.clone(), cx);
+            w.render_frame(cx);
+            for _ in 0..BADGE_AFTER_THE_TOOLBAR {
+                w.focus_next(cx);
+            }
+        })
+        .unwrap();
+        for (key, slots) in [("enter", 5), ("space", 3)] {
+            press_and_release(cx, handle, key);
+            assert_eq!(drawn_slots(cx, handle, &gallery).len(), slots, "{key}");
+        }
     }
 
     #[gpui_kit::test]
@@ -2216,7 +2253,7 @@ mod tests {
             .collect();
         seeded.add(&more);
         let (handle, view) = seeded.open(cx, FolderLayout::Gallery);
-        let gallery = cx.read_entity(&view, |v, cx| v.stage().read(cx).gallery().clone());
+        let gallery = cx.read_entity(&view, |v, cx| v.stage_entity().read(cx).gallery().clone());
         let draw = |cx: &mut TestAppContext| {
             cx.update_window(handle, |_, w, cx| w.render_frame(cx))
                 .unwrap();

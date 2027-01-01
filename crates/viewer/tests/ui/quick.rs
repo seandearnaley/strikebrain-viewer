@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, point, px};
 use viewer::{
@@ -292,42 +293,94 @@ fn csv_quick_window_toggles_table_and_closes_without_affecting_open_workspace(
     );
 }
 
+fn open_main(cx: &mut TestAppContext, store: StateStore) -> AnyWindowHandle {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        viewer::init(cx);
+    });
+    let opening = cx.update(|cx| open_main_window(Vec::new(), Some(store), false, false, cx));
+    let (handle, _) = finish_open(cx, opening).expect("open the main window");
+    cx.run_until_parked();
+    handle
+}
+
+fn choose_and_wait_for_the_save(cx: &mut TestAppContext, handle: AnyWindowHandle, action: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        let action = cx.build_action(action, None).expect("a known action");
+        window.dispatch_action(action, cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+    cx.executor().advance_clock(viewer::SAVE_DELAY);
+    cx.run_until_parked();
+}
+
+fn ticked_and_dark(cx: &mut TestAppContext) -> (Vec<String>, bool) {
+    let ticked = crate::menus::appearance_checks(cx)
+        .into_iter()
+        .filter_map(|(name, checked)| checked.then_some(name))
+        .collect();
+    (ticked, cx.update(|cx| cx.theme().is_dark()))
+}
+
 #[gpui_kit::test]
 fn opening_a_quick_window_does_not_undo_what_another_copy_saved(cx: &mut TestAppContext) {
     let dir = folder(&[("note.txt", "a note")]);
     let state_dir = tempfile::tempdir().unwrap();
     let state_path = state_dir.path().join("state.json");
     let ours = StateStore::at(&state_path);
-    let launch = |cx: &mut TestAppContext, store: StateStore| {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            viewer::init(cx);
-        });
-        let opening = cx.update(|cx| open_main_window(Vec::new(), Some(store), false, false, cx));
-        let (handle, _) = finish_open(cx, opening).expect("open the main window");
-        cx.run_until_parked();
-        handle
-    };
-    let main = launch(cx, ours.clone());
-    let other_copy = launch(cx, StateStore::at(&state_path));
+    let main = open_main(cx, ours.clone());
+    let other_copy = open_main(cx, StateStore::at(&state_path));
     let save_after = |cx: &mut TestAppContext, handle, action: &str| {
-        cx.update_window(handle, |_, window, cx| {
-            let action = cx.build_action(action, None).unwrap();
-            window.dispatch_action(action, cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        cx.executor().advance_clock(viewer::SAVE_DELAY);
-        cx.run_until_parked();
+        choose_and_wait_for_the_save(cx, handle, action);
         StateStore::at(&state_path).load().expect("a state file")
     };
 
-    let saved = save_after(cx, other_copy, "viewer::AppearanceDark");
-    assert_eq!(saved.appearance, viewer::Appearance::Dark);
+    assert!(save_after(cx, other_copy, "viewer::ToggleSidebar").explorer_hidden);
     open_quick(cx, dir.path().join("note.txt"), Some(ours), None);
-    let saved = save_after(cx, main, "viewer::ToggleSidebar");
-    assert!(saved.explorer_hidden);
+    let saved = save_after(cx, main, "viewer::AppearanceDark");
     assert_eq!(saved.appearance, viewer::Appearance::Dark);
+    assert!(saved.explorer_hidden);
+}
+
+#[gpui_kit::test]
+fn an_appearance_chosen_in_either_kind_of_window_is_the_whole_apps(cx: &mut TestAppContext) {
+    let dir = folder(&[("note.txt", "a note")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    let store = StateStore::at(&state_path);
+    let main = open_main(cx, store.clone());
+    let (quick, _) = open_quick(cx, dir.path().join("note.txt"), Some(store), None);
+
+    for (window, action, name, dark) in [
+        (quick, "viewer::AppearanceDark", "Dark", true),
+        (main, "viewer::AppearanceLight", "Light", false),
+        (quick, "viewer::AppearanceDark", "Dark", true),
+    ] {
+        choose_and_wait_for_the_save(cx, window, action);
+        assert_eq!(ticked_and_dark(cx), (vec![name.to_owned()], dark));
+        let saved = StateStore::at(&state_path).load().expect("a state file");
+        assert_eq!(format!("{:?}", saved.appearance), name);
+    }
+}
+
+#[gpui_kit::test]
+fn a_quick_window_alone_follows_the_saved_appearance_and_saves_no_choice(cx: &mut TestAppContext) {
+    let dir = folder(&[("note.txt", "a note")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    let saved = r#"{"version": 3, "appearance": "dark"}"#;
+    std::fs::write(&state_path, saved).unwrap();
+    let store = StateStore::at(&state_path);
+    let (quick, _) = open_quick(cx, dir.path().join("note.txt"), Some(store.clone()), None);
+    assert_eq!(ticked_and_dark(cx), (vec!["Dark".to_owned()], true));
+
+    choose_and_wait_for_the_save(cx, quick, "viewer::AppearanceLight");
+    assert_eq!(ticked_and_dark(cx), (vec!["Light".to_owned()], false));
+    assert_eq!(std::fs::read_to_string(&state_path).unwrap(), saved);
+
+    open_main(cx, store);
+    assert_eq!(ticked_and_dark(cx), (vec!["Dark".to_owned()], true));
 }
 
 fn click_markdown_link(cx: &mut TestAppContext, handle: AnyWindowHandle) {

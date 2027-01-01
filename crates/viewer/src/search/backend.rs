@@ -120,7 +120,7 @@ pub(crate) fn encode_query_read_only(
     settings: SearchSettings,
     query: &str,
 ) -> Result<Vec<f32>> {
-    let key_dir = super::index::create_private_temp_dir("strikebrain-viewer-cli")?;
+    let key_dir = super::index::create_private_temp_dir(super::index::KEY_DIR_PREFIX)?;
     let result = (|| {
         let mut backend = llama::LlamaBackend::load_read_only(store, settings, key_dir.clone())?;
         backend.encode_query(query)

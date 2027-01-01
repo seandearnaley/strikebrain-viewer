@@ -168,6 +168,16 @@ enum TrackSource {
     Streamed(StreamHandle),
 }
 
+/// How far a track may be sought. A streamed one of length 0 states none, and
+/// its end is not known until the stream reaches it.
+const fn farthest(streamed: bool, length: u64) -> u64 {
+    if streamed && length == 0 {
+        u64::MAX
+    } else {
+        length
+    }
+}
+
 struct TrackSlot {
     path: Arc<Path>,
     source: TrackSource,
@@ -461,7 +471,7 @@ impl AudioEngine {
             .saturating_mul(u64::from(sample_rate))
             .checked_div(1000)
             .unwrap_or(0)
-            .min(playable_frames);
+            .min(farthest(decoded.streamed, playable_frames));
 
         let file_limit = if allow_loop {
             super::AUDIO_FILE_LIMIT
@@ -508,9 +518,10 @@ impl AudioEngine {
             .slot_allows_loop
             .store(allow_loop, Ordering::Relaxed);
         self.state.duration_ms.store(duration_ms, Ordering::Relaxed);
-        self.state
-            .position_ms
-            .store(start_ms.min(duration_ms), Ordering::Relaxed);
+        self.state.position_ms.store(
+            start_ms.min(farthest(decoded.streamed, duration_ms)),
+            Ordering::Relaxed,
+        );
         if play {
             self.play();
         } else {
@@ -556,7 +567,7 @@ impl AudioEngine {
         // The device moves the cursor, and silence the position alone.
         let position_ms = self.state.position_ms.load(Ordering::Relaxed);
         if let TrackSource::Streamed(stream) = &slot.source
-            && !self.is_silent()
+            && (slot.total_frames == 0 || !self.is_silent())
         {
             let end = stream.feed.lock().end_frame();
             return end.is_some_and(|end| position_ms >= slot.ms_at(end));
@@ -606,15 +617,17 @@ impl AudioEngine {
     /// Seeks to `ms` milliseconds within the active track.
     pub(crate) fn seek_ms(&self, ms: u64) {
         let dur = self.state.duration_ms.load(Ordering::Relaxed);
-        let clamped = ms.min(dur);
+        let mut clamped = ms.min(dur);
         if let Ok(mut guard) = self.state.slot.lock()
             && let Some(slot) = guard.as_mut()
         {
+            let streamed = matches!(slot.source, TrackSource::Streamed(_));
+            clamped = ms.min(farthest(streamed, dur));
             let frame = clamped
                 .saturating_mul(u64::from(slot.sample_rate))
                 .checked_div(1000)
                 .unwrap_or(0)
-                .min(slot.total_frames);
+                .min(farthest(streamed, slot.total_frames));
             #[expect(clippy::cast_precision_loss, reason = "frame position fits in f64")]
             {
                 slot.cursor_frames = frame as f64;
@@ -933,11 +946,6 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
     let Some(slot) = guard.as_mut() else {
         return;
     };
-    if slot.total_frames == 0 {
-        state.playing.store(false, Ordering::Release);
-        return;
-    }
-
     let looping = slot.allow_loop && state.looping.load(Ordering::Relaxed);
     let voice = Voice {
         channels: slot.channels,
@@ -950,7 +958,7 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
 
     match &slot.source {
         TrackSource::Buffered(samples) => {
-            if samples.is_empty() {
+            if total_frames == 0 {
                 state.playing.store(false, Ordering::Release);
                 return;
             }
@@ -997,13 +1005,13 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
             let reached = slot.cursor_frames as u64;
             ring.consume_to(reached);
             stream.feed.refill(&ring);
-            slot.total_frames = ring
-                .end_frame()
-                .unwrap_or_else(|| slot.total_frames.max(reached));
-            slot.duration_ms = match ring.end_frame() {
-                Some(end) => slot.ms_at(end),
-                None => slot.duration_ms.max(slot.ms_at(reached)),
-            };
+            if let Some(end) = ring.end_frame() {
+                slot.total_frames = end;
+                slot.duration_ms = slot.ms_at(end);
+            } else if slot.total_frames > 0 {
+                slot.total_frames = slot.total_frames.max(reached);
+                slot.duration_ms = slot.duration_ms.max(slot.ms_at(reached));
+            }
             state.duration_ms.store(slot.duration_ms, Ordering::Relaxed);
         }
     }
@@ -1011,9 +1019,11 @@ fn fill_buffer_f32(state: &SharedState, out: &mut [f32], out_rate: u32, out_chan
     let pos_ms = ((slot.cursor_frames / f64::from(slot.sample_rate)) * 1000.0)
         .round()
         .max(0.0) as u64;
-    state
-        .position_ms
-        .store(pos_ms.min(slot.duration_ms), Ordering::Relaxed);
+    let streamed = matches!(slot.source, TrackSource::Streamed(_));
+    state.position_ms.store(
+        pos_ms.min(farthest(streamed, slot.duration_ms)),
+        Ordering::Relaxed,
+    );
 }
 
 struct Voice {
@@ -1555,6 +1565,33 @@ mod tests {
         engine.pause();
         engine.play();
         assert_eq!(engine.snapshot().position_ms, 250);
+    }
+
+    #[gpui_kit::test]
+    fn a_track_that_states_no_length_plays_to_the_end_of_its_sound(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("a.wav");
+        let long = [vec![3_277; 32_000], vec![26_214; 32_000]].concat();
+        write_test_wav(&wav, RATE, 1, &long, None, None).unwrap();
+        let mut decoded = streamed(&wav);
+        decoded.metadata.duration_ms = 0;
+        decoded.total_frames = 0;
+        let engine = AudioEngine::new(AudioOutput::System, cx.executor());
+        engine.state.device.set(Device::Open);
+        engine.set_volume(1.0);
+        let at = |engine: &AudioEngine| {
+            let now = engine.snapshot();
+            (now.playing, now.position_ms, now.duration_ms)
+        };
+        engine.load_one_shot(Arc::from(wav.as_path()), &decoded, 100, true);
+        assert_eq!(at(&engine), (true, 100, 0));
+        assert_quiet(&hear(&engine, 1_600));
+        assert_eq!(at(&engine), (true, 200, 0));
+        engine.seek_ms(3_900);
+        assert_eq!(at(&engine), (true, 3_900, 0));
+        assert_loud(&hear(&engine, 1_500));
+        hear(&engine, 200);
+        assert_eq!(at(&engine), (false, 4_000, 4_000));
     }
 
     #[gpui_kit::test]

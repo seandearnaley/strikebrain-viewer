@@ -156,7 +156,7 @@ pub(crate) fn inspect_file(path: &Path, stop: &AtomicBool) -> Option<FileMetadat
     let viewer = viewer_for(&name, &head);
     let (kind_label, detail) = match viewer {
         Viewer::Image => {
-            let image_meta = if size <= IMAGE_LIMIT {
+            let image_meta = if size <= IMAGE_LIMIT || raw::is_raw(path) {
                 let _rewound = file.seek(SeekFrom::Start(0));
                 inspect_image(file, &head, &extension)
             } else {
@@ -1360,9 +1360,10 @@ fn decode_utf16_comment(bytes: &[u8], default_endian: Endian) -> String {
 fn combine_camera(make: Option<&str>, model: Option<&str>) -> Option<String> {
     match (make.map(str::trim), model.map(str::trim)) {
         (Some(mk), Some(md)) if !mk.is_empty() && !md.is_empty() => {
+            let maker = mk.split_whitespace().next().unwrap_or(mk);
             if md
                 .to_ascii_lowercase()
-                .starts_with(&mk.to_ascii_lowercase())
+                .starts_with(&maker.to_ascii_lowercase())
             {
                 Some(md.to_owned())
             } else {
@@ -1391,9 +1392,11 @@ fn format_exposure((num, den): (u32, u32)) -> Option<String> {
     if num == 0 || den == 0 {
         return None;
     }
+    let secs = f64::from(num) / f64::from(den);
     if num < den {
-        let denom = (f64::from(den) / f64::from(num)).round();
-        if denom >= 2.0 {
+        let denom = secs.recip().round();
+        let is_right = (secs.recip() - denom).abs() < 0.05;
+        if denom >= 2.0 && (is_right || secs < 0.3) {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -1402,7 +1405,6 @@ fn format_exposure((num, den): (u32, u32)) -> Option<String> {
             return Some(format!("1/{} s", denom as u64));
         }
     }
-    let secs = f64::from(num) / f64::from(den);
     if (secs - secs.round()).abs() < 0.05 {
         Some(format!("{:.0} s", secs.round()))
     } else {
@@ -1756,6 +1758,8 @@ mod tests {
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, file).unwrap();
+            let grown = std::fs::File::options().write(true).open(&path).unwrap();
+            grown.set_len(IMAGE_LIMIT + 1).unwrap();
             let meta = inspect_file(&path, &AtomicBool::new(false)).unwrap();
             let MediaDetail::Image(image) = meta.detail else {
                 panic!("expected image");
@@ -1770,6 +1774,35 @@ mod tests {
                     .unwrap()
                     .contains(camera)
             );
+        }
+    }
+
+    #[test]
+    fn a_camera_names_its_maker_once() {
+        for (make, model, camera) in [
+            ("NIKON CORPORATION", "NIKON D850", "NIKON D850"),
+            ("Leica Camera AG", "LEICA M10", "LEICA M10"),
+            ("Canon", "Canon EOS R6", "Canon EOS R6"),
+            ("SONY", "ILCE-7M3", "SONY ILCE-7M3"),
+            ("LG Electronics", "LG-H870", "LG-H870"),
+            ("", "ILCE-7M3", "ILCE-7M3"),
+        ] {
+            assert_eq!(combine_camera(Some(make), Some(model)).unwrap(), camera);
+        }
+    }
+
+    #[test]
+    fn an_exposure_is_a_fraction_only_where_one_is_right() {
+        for (time, label) in [
+            ((1, 250), "1/250 s"),
+            ((10, 2_994), "1/299 s"),
+            ((10, 30), "1/3 s"),
+            ((4, 10), "0.4 s"),
+            ((1, 2), "1/2 s"),
+            ((6, 10), "0.6 s"),
+            ((2, 1), "2 s"),
+        ] {
+            assert_eq!(format_exposure(time).as_deref(), Some(label), "{time:?}");
         }
     }
 

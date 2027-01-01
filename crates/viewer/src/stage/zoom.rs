@@ -403,7 +403,7 @@ impl Stage {
         let picture = img(picture.image)
             .id(("image", path_key(&file.path)))
             .size_full()
-            .object_fit(ObjectFit::Contain);
+            .object_fit(ObjectFit::Fill);
         let density = window.scale_factor();
         let native = dimensions.to_pixels(density);
         let entity = cx.entity();
@@ -606,7 +606,8 @@ impl Stage {
                     self.zoom.text.dragging = true;
                 }
                 2 => {
-                    self.zoom.text.selection = text.word_selection(pos);
+                    self.zoom.text.selection = screen_to_norm(event.position, img_bounds)
+                        .and_then(|(x, _)| text.word_selection(pos.line, x));
                     self.zoom.text.dragging = false;
                 }
                 _ => {

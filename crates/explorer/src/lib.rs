@@ -38,7 +38,7 @@ pub use storage::{
     StorageId, StorageKind, StorageNode, StorageProgress, StorageReport, StorageSlice, TopFile,
     allocated_bytes, scan_storage, scan_storage_progressive,
 };
-pub use tree::{HeldNode, Kind, Tree, TreeError, compare_names};
+pub use tree::{HeldNode, Kind, Tree, TreeError, compare_names, lowercase};
 
 /// A position in one tree, while it is borrowed. [`Tree::hold`] keeps one for later.
 /// ```compile_fail

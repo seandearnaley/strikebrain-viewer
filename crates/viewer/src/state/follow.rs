@@ -146,18 +146,17 @@ async fn wait_for_stable_candidate(
 fn collect_regular_files(
     explorer: &Explorer,
     folder_id: NodeId<'_>,
-    folder_path: &Path,
 ) -> (HashSet<PathBuf>, Vec<PathBuf>) {
     let tree = explorer.tree();
     let mut all = HashSet::new();
     let mut visible = Vec::new();
-    let mut stack = vec![(folder_id, folder_path.to_path_buf())];
-    while let Some((dir_id, dir_path)) = stack.pop() {
+    let mut stack = vec![folder_id];
+    while let Some(dir_id) = stack.pop() {
         for &child in tree.children(dir_id) {
-            let child_path = dir_path.join(tree.name(child));
             match tree.kind(child) {
-                Kind::Dir => stack.push((child, child_path)),
+                Kind::Dir => stack.push(child),
                 Kind::File => {
+                    let child_path = tree.abs_path(child);
                     if explorer.visibility().is_visible(child) {
                         visible.push(child_path.clone());
                     }
@@ -205,7 +204,7 @@ impl AppState {
         else {
             return;
         };
-        let (seen, _) = collect_regular_files(explorer, folder_id, &target);
+        let (seen, _) = collect_regular_files(explorer, folder_id);
         let listed = Listed {
             show_ignored: self.show_ignored,
             whole: !explorer.tree().is_partial(folder_id),
@@ -272,7 +271,7 @@ impl AppState {
             cx.notify();
             return;
         };
-        let (current_files, visible_files) = collect_regular_files(explorer, folder_id, &target);
+        let (current_files, visible_files) = collect_regular_files(explorer, folder_id);
         let listed = Listed {
             show_ignored: self.show_ignored,
             whole: !explorer.tree().is_partial(folder_id),
@@ -507,6 +506,30 @@ mod tests {
             assert!(s.is_following_folder());
             assert_eq!(s.stage_view(), StageView::FolderFile);
             assert_eq!(current_name(s).as_deref(), Some("render.txt"));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn a_new_file_whose_name_is_not_utf_8_is_followed(cx: &mut TestAppContext) {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        std::fs::write(root.join("seed.txt"), "seed").unwrap();
+        let state = cx.new(|cx| AppState::new(Launch::Folders(vec![root.clone()]), cx));
+        cx.run_until_parked();
+        state.update(cx, |s, cx| s.toggle_follow_folder(cx));
+
+        let odd = root.join(std::ffi::OsStr::from_bytes(b"odd-\xff.txt"));
+        std::fs::write(&odd, "odd").unwrap();
+        state.update(cx, AppState::refresh_and_land);
+        cx.run_until_parked();
+        cx.executor().advance_clock(FOLLOW_SETTLE_DELAY);
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert!(s.current().is_some());
+            assert_eq!(s.current(), s.listed(&odd));
         });
     }
 

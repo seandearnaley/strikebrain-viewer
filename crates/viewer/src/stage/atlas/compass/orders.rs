@@ -74,7 +74,7 @@ fn leave_while_texture_is_resolving(
     cx.run_until_parked();
     let at_the_poles = |cx: &mut TestAppContext| {
         cx.read_entity(&view, |view, cx| {
-            files_at_the_poles(&view.stage().read(cx).atlas().read(cx).layout)
+            files_at_the_poles(&view.stage_entity().read(cx).atlas().read(cx).layout)
         })
     };
     assert_eq!(at_the_poles(cx), ["calm", "energetic", "dark", "bright"]);
@@ -135,7 +135,7 @@ fn poles_named_by_files_are_the_files_of_the_folder_shown(cx: &mut TestAppContex
         click_row(cx, handle, &view, &files.root.join(folder));
         cx.run_until_parked();
         cx.read_entity(&view, |view, cx| {
-            let layout = view.stage().read(cx).atlas().read(cx).layout.clone();
+            let layout = view.stage_entity().read(cx).atlas().read(cx).layout.clone();
             (layout.nodes.len(), files_at_the_poles(&layout))
         })
     };
@@ -180,7 +180,9 @@ impl Walk {
             .collect();
         let files = Indexed::new(&files);
         let (handle, view) = files.open(cx, FolderLayout::Atlas);
-        let atlas = cx.read_entity(&view, |view, cx| view.stage().read(cx).atlas().clone());
+        let atlas = cx.read_entity(&view, |view, cx| {
+            view.stage_entity().read(cx).atlas().clone()
+        });
         let layouts = ["before", "after"].map(|folder| {
             click_row(cx, handle, &view, &files.root.join(folder));
             cx.run_until_parked();

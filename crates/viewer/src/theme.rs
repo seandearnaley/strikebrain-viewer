@@ -13,10 +13,10 @@ use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle, Them
 use gpui_kit::component::{
     ActiveTheme as _, Colorize as _, Theme, ThemeConfig, ThemeConfigColors, ThemeMode, hsl,
 };
-use gpui_kit::{App, FontFeatures, Hsla, SharedString, Window};
+use gpui_kit::{App, FontFeatures, Global, Hsla, SharedString, Window};
 use serde::{Deserialize, Serialize};
 
-/// The window's colour appearance: follow the operating system, or force
+/// The whole app's colour appearance: follow the operating system, or force
 /// light or dark mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,6 +25,15 @@ pub enum Appearance {
     System,
     Light,
     Dark,
+}
+
+impl Global for Appearance {}
+
+impl Appearance {
+    #[must_use]
+    pub fn current(cx: &App) -> Self {
+        cx.try_global().copied().unwrap_or_default()
+    }
 }
 
 /// Tabular figures, so numbers line up digit under digit: sizes in the
@@ -269,12 +278,15 @@ pub(crate) fn follow_system(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
 }
 
-/// Applies `appearance` to the application's theme.
-pub(crate) fn apply(appearance: Appearance, window: Option<&mut Window>, cx: &mut App) {
+pub(crate) fn set_appearance(appearance: Appearance, window: &mut Window, cx: &mut App) {
+    if cx.try_global() == Some(&appearance) {
+        return;
+    }
+    cx.set_global(appearance);
     match appearance {
-        Appearance::System => Theme::sync_system_appearance(window, cx),
-        Appearance::Light => Theme::change(ThemeMode::Light, window, cx),
-        Appearance::Dark => Theme::change(ThemeMode::Dark, window, cx),
+        Appearance::System => follow_system(window, cx),
+        Appearance::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+        Appearance::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
     }
 }
 

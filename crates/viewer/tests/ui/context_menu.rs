@@ -6,7 +6,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, ElementId, InputEvent as _, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, TestAppContext, point, px,
 };
-use viewer::keys::FolderListView;
+use viewer::keys::{FolderListView, FolderStorageView};
 use viewer::{AppState, Launch};
 
 use crate::{
@@ -345,6 +345,30 @@ fn stage_folder_grid_folder_list_and_gallery_tiles_open_context_menus(cx: &mut T
     );
     choose_popup_item(cx, handle, "Deselect All");
     assert_eq!(read(cx, &view, AppState::selected_count), 0);
+}
+
+#[gpui_kit::test]
+fn a_storage_entry_lists_file_commands_in_the_trees_order(cx: &mut TestAppContext) {
+    let dir = folder(&[("docs/report.txt", "r")]);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let docs = node(cx, &view, "docs");
+    click(cx, handle, row(docs));
+    dispatch(cx, handle, FolderStorageView);
+    cx.run_until_parked();
+    right_click(cx, handle, ("storage-crumb-current", 1usize));
+    assert_eq!(
+        menu_items(cx, handle),
+        [
+            "Open in Default App",
+            REVEAL,
+            "Copy Path",
+            "Cut",
+            "Copy",
+            "Move to…",
+            "Rename…",
+            "Move to Trash"
+        ]
+    );
 }
 
 #[gpui_kit::test]

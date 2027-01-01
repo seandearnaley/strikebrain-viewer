@@ -27,7 +27,26 @@
 //! nothing until Esc. ⌘Q still quits.
 
 use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll, Undo};
-use gpui_kit::{KeyBinding, NoAction, actions};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::{Action, KeyBinding, KeyContext, Keystroke, NoAction, Window, actions};
+
+/// The key that runs `action` now: the first, which is the one to show, if it has several.
+pub(crate) fn hint(action: &dyn Action, context: Option<&str>, window: &Window) -> Option<String> {
+    let context = context.and_then(|context| KeyContext::parse(context).ok());
+    let bindings = window.bindings_for_action_in_context(action, context.unwrap_or_default());
+    bindings.first().map(shown)
+}
+
+pub(crate) fn shown(binding: &KeyBinding) -> String {
+    let strokes = binding.keystrokes().iter().map(|key| {
+        Kbd::format(&Keystroke {
+            modifiers: *key.modifiers(),
+            key: key.key().into(),
+            key_char: None,
+        })
+    });
+    strokes.collect::<Vec<_>>().join(" ")
+}
 
 /// A key with the platform's command modifier: `secondary!("o")` is
 /// `cmd-o` on macOS and `ctrl-o` elsewhere. `KeyBinding::new` takes the

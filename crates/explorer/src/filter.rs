@@ -16,7 +16,7 @@ use fixedbitset::FixedBitSet;
 use memchr::memmem::Finder;
 
 use crate::bits::Ranks;
-use crate::tree::push_lowercase;
+use crate::tree::{lowercase, push_lowercase};
 use crate::{
     NodeId, Tree, bits, is_audio_extension, is_binary_extension, is_image_extension,
     is_video_extension,
@@ -46,9 +46,7 @@ impl Query {
                 Some(rest) if !rest.is_empty() => (&mut query.exclude, rest),
                 _ => (&mut query.include, term),
             };
-            let mut lower = String::with_capacity(body.len());
-            push_lowercase(&mut lower, body);
-            list.push(lower);
+            list.push(lowercase(body));
         }
         query
     }
@@ -77,8 +75,7 @@ impl Query {
         if self.is_empty() {
             return true;
         }
-        let mut lower = String::with_capacity(text.len());
-        push_lowercase(&mut lower, text);
+        let lower = lowercase(text);
         self.include
             .iter()
             .all(|term| lower.contains(term.as_str()))

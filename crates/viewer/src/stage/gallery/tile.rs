@@ -19,10 +19,10 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, Context, IntoElement, KeyDownEvent, MouseButton,
-    MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, RenderImage, RenderOnce, Role,
-    SharedString, Size, StatefulInteractiveElement, Styled as _, StyledImage as _,
-    TestSupportExt as _, Window, canvas, div, img, prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, Context, IntoElement, MouseButton, MouseMoveEvent,
+    ObjectFit, ParentElement as _, Pixels, RenderImage, RenderOnce, Role, SharedString, Size,
+    StatefulInteractiveElement, Styled as _, StyledImage as _, TestSupportExt as _, Window, canvas,
+    div, img, prelude::*, px,
 };
 
 use super::grid::{NAME_GAP, NAME_LINE};
@@ -611,7 +611,6 @@ impl Tile {
         }
         .into();
         let tip = label.clone();
-        let on_audition_key = Rc::clone(&on_audition);
         Some(
             div()
                 .id(("tile-audition", self.index))
@@ -645,14 +644,6 @@ impl Tile {
                     cx.stop_propagation();
                     on_audition(window, cx);
                 })
-                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                    if !ev.keystroke.modifiers.modified()
-                        && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                    {
-                        cx.stop_propagation();
-                        on_audition_key(window, cx);
-                    }
-                })
                 .child(Icon::new(icon).size_3().text_color(if playing {
                     theme.primary_foreground
                 } else {
@@ -668,7 +659,6 @@ impl Tile {
             return None;
         };
         let on_toggle = Rc::clone(&badge.on_toggle);
-        let on_toggle_key = Rc::clone(&badge.on_toggle);
         let theme = cx.theme();
         let label: SharedString = if badge.expanded {
             format!("− ×{}", badge.count).into()
@@ -715,14 +705,6 @@ impl Tile {
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     on_toggle(window, cx);
-                })
-                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                    if !ev.keystroke.modifiers.modified()
-                        && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                    {
-                        cx.stop_propagation();
-                        on_toggle_key(window, cx);
-                    }
                 })
                 .child(
                     Icon::new(AssetIcon::Layers)

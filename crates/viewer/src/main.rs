@@ -110,7 +110,8 @@ Usage: strikebrain-viewer [FOLDER or FILE]...
        strikebrain-viewer mcp [OPTIONS]
 
 Opens the folders, or with none the folders open last time, and shows each
-file: in an open folder that holds it, or on its own.
+file: in an open folder that holds it, or on its own. One file alone opens
+in a compact window.
 
   search         Search already-indexed folders and emit JSON (read-only)
   mcp            Run the local MCP server over stdio (live GUI proxy or offline read-only)
@@ -184,7 +185,7 @@ fn main() -> ExitCode {
     app.run(move |cx| {
         gpui_kit::init(cx);
         viewer::init(cx);
-        load_user_command_stores(cx);
+        load_user_command_stores(store.as_ref(), cx);
         // Closing the window quits, as ⌘Q does: `open_main_window` makes
         // its close button quit, keeping the window for the quit's save.
         cx.spawn(async move |cx| {

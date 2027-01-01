@@ -16,12 +16,14 @@ use gpui_kit::{
 };
 
 use super::charts::ClearFilterFn;
-use super::duplicates::similarity_pct;
 use super::volume::VolumeInfo;
-use super::{CachedReport, IndexedFiles, NoFiles, StorageView, file_name, render_no_files};
+use super::{
+    CachedReport, IndexedFiles, NoFiles, StorageView, file_name, is_left, render_no_files,
+};
 use crate::explorer_panel::grouped;
 use crate::row::file_icon;
 use crate::search::diff::{DiffItem, FolderDiffReport, Gaps, compare_folder_centroids};
+use crate::search::slab::similarity_pct;
 use crate::stage::Load;
 use crate::theme::TABULAR_FIGURES;
 
@@ -31,6 +33,7 @@ const DIFF_LIMIT: usize = 25;
 struct CompareKey {
     a: IndexedFiles,
     b: IndexedFiles,
+    deleted: Vec<PathBuf>,
 }
 
 struct CompareResult {
@@ -87,6 +90,7 @@ impl StorageView {
         let key = CompareKey {
             a: self.indexed_files_in(&folder_a, folder_a.clone(), cx),
             b,
+            deleted: self.state.read(cx).deleted_paths(),
         };
         self.compare.other_folder = Some(folder_b.clone());
         let was = self.compare.key.as_ref();
@@ -124,7 +128,10 @@ impl StorageView {
                             .load(store, rep)
                         {
                             Err(NoFiles::NoneMatch) => Ok(Vec::new()),
-                            read => read,
+                            read => read.map(|mut files| {
+                                files.retain(|file| is_left(&file.path, &key.deleted));
+                                files
+                            }),
                         };
                     let (a, b) = (
                         load(key.a, report_a.as_deref())?,
@@ -145,7 +152,7 @@ impl StorageView {
                         .chain(&report.outliers_a)
                     {
                         if let Ok(meta) = std::fs::symlink_metadata(&item.path) {
-                            allocated.insert(item.path.clone(), allocated_size_of(&meta));
+                            allocated.insert(item.path.clone(), explorer::allocated_bytes(&meta));
                         }
                     }
                     Ok(CompareResult { report, allocated })
@@ -321,23 +328,6 @@ impl StorageView {
     }
 }
 
-fn allocated_size_of(meta: &std::fs::Metadata) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        meta.blocks().saturating_mul(512)
-    }
-    #[cfg(not(unix))]
-    {
-        let len = meta.len();
-        if len == 0 {
-            0
-        } else {
-            len.div_ceil(4096).saturating_mul(4096)
-        }
-    }
-}
-
 fn render_diff_section(
     id: &'static str,
     title: String,
@@ -438,7 +428,7 @@ mod tests {
     use super::*;
     use crate::explorer_panel::IndexEvent;
     use crate::stage::storage::tests::{Dashboard, text_files};
-    use crate::state::LibraryChange;
+    use crate::state::{DeleteVerb, LibraryChange};
     use crate::testing::{Indexed, along, click_row};
 
     fn beside(
@@ -476,6 +466,62 @@ mod tests {
         dashboard.click_tab(cx, 4);
         assert!(!dashboard.shows(cx, "compare-gaps-b"));
         assert!(!dashboard.shows(cx, "storage-compare-overlap"));
+    }
+
+    #[gpui_kit::test]
+    fn a_deleted_file_is_no_difference_before_the_index_forgets_it(cx: &mut TestAppContext) {
+        let (dashboard, second, _other) = beside(
+            cx,
+            &[("x.txt", along(4, 5, 1.0)), ("y.txt", along(6, 7, 1.0))],
+        );
+        dashboard.click_tab(cx, 4);
+        let differences = |cx: &mut TestAppContext| {
+            dashboard.settle(cx);
+            dashboard.settle(cx);
+            dashboard.update(cx, |storage, _| {
+                let report = storage.compare.report().unwrap();
+                [&report.gaps_in_b, &report.gaps_in_a].map(|gaps| {
+                    let files = gaps.least_like.iter();
+                    let mut names: Vec<_> = files
+                        .map(|item| file_name(&item.path).to_string())
+                        .collect();
+                    names.sort();
+                    (gaps.total, names)
+                })
+            })
+        };
+        let named = |names: &[&str]| {
+            let names: Vec<_> = names.iter().map(|&name| name.to_owned()).collect();
+            (names.len(), names)
+        };
+        let all = [
+            named(&["a.txt", "b.txt", "c.txt"]),
+            named(&["x.txt", "y.txt"]),
+        ];
+        assert_eq!(differences(cx), all);
+
+        let left = [named(&["a.txt", "b.txt"]), named(&["y.txt"])];
+        let gone = [
+            dashboard.files.root.join("songs/c.txt"),
+            second.join("x.txt"),
+        ];
+        let ops = gone.clone().map(|path| {
+            dashboard.state(cx, |state, cx| {
+                state.begin_optimistic_delete(vec![path], DeleteVerb::Trash, cx)
+            })
+        });
+        assert_eq!(differences(cx), left, "as the deletes begin");
+
+        for (op, path) in ops.into_iter().zip(&gone) {
+            std::fs::remove_file(path).unwrap();
+            dashboard.state(cx, |state, cx| {
+                state.commit_optimistic_delete(op, std::slice::from_ref(path), &[], cx);
+                state.refresh(cx);
+            });
+        }
+        cx.run_until_parked();
+        assert!(dashboard.state(cx, |state, _| state.deleted_paths().is_empty()));
+        assert_eq!(differences(cx), left, "once they are gone");
     }
 
     #[gpui_kit::test]

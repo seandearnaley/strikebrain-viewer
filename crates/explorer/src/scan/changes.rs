@@ -2,21 +2,16 @@
 //! puts in front of a rescan, so a busy folder the scan leaves out (a
 //! build's `target/`, `node_modules/`, `.git/`) never causes one. The one
 //! file in `.git` that can is `info/exclude`, which holds ignore rules.
-//!
-//! The decision uses the scan's own rules. A changed path the tree lists
-//! matters: something on screen changed or went. Otherwise the first part
-//! of the path the tree does not list matters only if it still exists and
-//! the same ignore rules and filter would list it. Each such path is asked
-//! about once, and no folder is listed to answer.
+//! [`changes_matter`] decides, and lists no folder to answer.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
-use ignore::IncrementalIgnore;
-
-use super::{ALWAYS_SKIPPED, ScanOptions, entry_kind, matcher};
+use super::rules::IgnoreLayer;
+use super::{ALWAYS_SKIPPED, ScanOptions, entry_kind};
 use crate::{Kind, NodeId, Tree};
 
 /// Whether a change at any of `changed` can alter what [`super::scan`] of
@@ -28,6 +23,7 @@ use crate::{Kind, NodeId, Tree};
 /// - A path inside `.git`, or a `.DS_Store`, does not matter: the scan skips
 ///   both. `.git/info/exclude` does while its rules apply.
 /// - A path the tree lists matters, whatever happened to it.
+/// - So does an ignore file in a folder the tree lists, as one can hide itself.
 /// - Otherwise only the first part of the path the tree lacks is asked
 ///   about: if it is gone, nothing the tree shows changed; if it exists, it
 ///   matters when the scan would list it, so a new file shows and a file
@@ -75,12 +71,19 @@ pub fn changes_matter(
         if tree.kind(deepest) != Kind::Dir {
             continue;
         }
+        let holds_rules = |name: &OsStr| name == ".gitignore" || name == ".ignore";
+        if !options.show_ignored && listed == names.len() - 1 && holds_rules(names[listed]) {
+            return true;
+        }
         let first_missing: PathBuf = names[..=listed].iter().collect();
         if asked.contains(&first_missing) {
             continue;
         }
-        let rules = rules.get_or_insert_with(|| matcher(root, options));
-        if would_list(rules, &first_missing) {
+        let rules = rules.get_or_insert_with(|| DiskRules {
+            root,
+            of: HashMap::new(),
+        });
+        if rules.would_list(&root.join(&first_missing), options) {
             return true;
         }
         asked.insert(first_missing);
@@ -127,13 +130,41 @@ fn deepest_listed<'t>(tree: &'t Tree, folder: NodeId<'t>, names: &[&OsStr]) -> (
     (node, names.len())
 }
 
-/// Whether a scan with `rules` would list `entry`, a path relative to their
-/// root in a folder the scan listed: it exists, and nothing hides it.
-fn would_list(rules: &mut IncrementalIgnore, entry: &Path) -> bool {
-    fs::symlink_metadata(rules.root().join(entry))
-        .ok()
-        .and_then(|found| entry_kind(found.file_type()))
-        .is_some_and(|kind| !rules.matched(entry, kind == Kind::Dir).is_ignore())
+/// The ignore rules on disk now, read for the folders asked about.
+struct DiskRules<'a> {
+    root: &'a Path,
+    /// Each folder's rules; none in a folder they hide.
+    of: HashMap<PathBuf, Option<Arc<IgnoreLayer>>>,
+}
+
+impl DiskRules<'_> {
+    fn in_folder(&mut self, dir: &Path) -> Option<Arc<IgnoreLayer>> {
+        if let Some(known) = self.of.get(dir) {
+            return known.clone();
+        }
+        let above = if dir == self.root {
+            Some(IgnoreLayer::for_root(dir, true))
+        } else {
+            let above = dir.parent().and_then(|parent| self.in_folder(parent));
+            above.filter(|above| !above.is_ignored(dir, true))
+        };
+        let rules = above.map(|above| above.for_unlisted_dir(dir));
+        self.of.insert(dir.to_path_buf(), rules.clone());
+        rules
+    }
+
+    /// Whether a scan would list `entry`, in a folder the scan listed.
+    fn would_list(&mut self, entry: &Path, options: ScanOptions) -> bool {
+        let found = fs::symlink_metadata(entry).ok();
+        let Some(kind) = found.and_then(|found| entry_kind(found.file_type())) else {
+            return false;
+        };
+        if options.show_ignored {
+            return true;
+        }
+        let rules = entry.parent().and_then(|dir| self.in_folder(dir));
+        rules.is_some_and(|rules| !rules.is_ignored(entry, kind == Kind::Dir))
+    }
 }
 
 #[cfg(test)]
@@ -292,6 +323,28 @@ mod tests {
             assert_eq!(changes_matter(&tree, RULES, &changed), listed, "{path}");
             assert!(changes_matter(&tree, EVERYTHING, &changed), "{path}");
         }
+    }
+
+    #[test]
+    fn a_change_to_an_ignore_file_that_hides_itself_matters() {
+        let (dir, _) = project();
+        touch(dir.path(), "build/out.o");
+        touch(dir.path(), "plain/a.txt");
+        let hides_all = dir.path().join("build/.gitignore");
+        fs::write(&hides_all, "*\n").unwrap();
+        let tree = scan(dir.path(), RULES, &AtomicBool::new(false)).unwrap();
+        assert!(tree.find("build").is_some() && tree.find("build/out.o").is_none());
+        let changed = at(&tree, "build/.gitignore");
+        fs::write(&hides_all, "*\n!out.o\n").unwrap();
+        assert!(changes_matter(&tree, RULES, &changed), "edited");
+        fs::remove_file(&hides_all).unwrap();
+        assert!(changes_matter(&tree, RULES, &changed), "deleted");
+        fs::write(dir.path().join("plain/.ignore"), "*\n").unwrap();
+        let created = at(&tree, "plain/.ignore");
+        assert!(changes_matter(&tree, RULES, &created), "created");
+        touch(dir.path(), "target/.gitignore");
+        let hidden = at(&tree, "target/.gitignore");
+        assert!(!changes_matter(&tree, RULES, &hidden), "in a hidden folder");
     }
 
     #[test]

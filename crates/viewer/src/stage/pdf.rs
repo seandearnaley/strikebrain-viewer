@@ -125,8 +125,16 @@ impl PdfView {
         }
     }
 
+    pub(super) fn retry_failed(&mut self, cx: &mut Context<Self>) {
+        if !self.failed.is_empty() {
+            self.failed.clear();
+            cx.notify();
+        }
+    }
+
     pub(super) fn rest(&mut self, cx: &Context<Self>) {
         self.drawing = None;
+        self.failed.clear();
         if let Some(document) = self.document.clone() {
             cx.background_spawn(async move { document.rest() }).detach();
         }
@@ -139,6 +147,7 @@ impl PdfView {
                 down: -1.,
             });
             self.presenting = presenting;
+            self.failed.clear();
             cx.notify();
         }
     }
@@ -192,6 +201,7 @@ impl PdfView {
     pub(super) fn set_scale(&mut self, scale: Option<f32>, cx: &mut Context<Self>) {
         if !self.presenting {
             self.scale = scale.map(clamped);
+            self.failed.clear();
             cx.notify();
         }
     }

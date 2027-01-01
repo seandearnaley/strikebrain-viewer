@@ -32,6 +32,25 @@ fn write_png(dir: &Path, name: &str, width: u32, height: u32) {
 }
 
 #[gpui_kit::test]
+fn a_picture_past_the_largest_texture_shows_and_zooms_at_its_own_size(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write_png(dir.path(), "tall.png", 400, 20_000);
+    let (handle, view) = open_app(cx, Launch::Folders(vec![dir.path().to_owned()]));
+    let tall = node(cx, &view, "tall.png");
+    click(cx, handle, row(tall));
+    double_click(cx, handle, "zoom-picture");
+    cx.update_window(handle, |_, w, cx| {
+        w.render_frame(cx);
+        let meta = w.find("image-meta").label().unwrap_or_default().to_owned();
+        assert!(meta.starts_with("400 × 20000 · PNG · "), "{meta}");
+        let (drawn, density) = (w.find("zoom-picture").bounds().size, w.scale_factor());
+        assert_eq!(drawn.width, px(400. / density));
+        assert_eq!(drawn.height, px(20_000. / density));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn image_keyboard_zoom_double_click_and_floating_hud(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     write_png(dir.path(), "wide.png", 1600, 1000);

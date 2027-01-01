@@ -2,7 +2,9 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{ScrollDelta, ScrollEvent, TouchPhase};
 
-const WHEEL_ROWS_PER_LINE: f32 = 3.0;
+const WHEEL_ROWS_PER_NOTCH: f32 = 3.0;
+/// On Windows it is the person's own setting, and 3 unless they change it.
+pub(super) const LINES_PER_NOTCH: f32 = if cfg!(target_os = "macos") { 1.0 } else { 3.0 };
 const WHEEL_STREAK_WINDOW: Duration = Duration::from_millis(260);
 const PIXEL_STREAM_WINDOW: Duration = Duration::from_millis(180);
 const PIXEL_BOOST_THRESHOLD_PX_S: f32 = 650.0;
@@ -17,6 +19,7 @@ const MAX_FRAME_DT_SECS: f32 = 0.032;
 pub(super) struct ScrollMetrics {
     pub(super) row_height: f32,
     pub(super) line_height: f32,
+    pub(super) lines_per_notch: f32,
     pub(super) viewport_height: f32,
     pub(super) max_scroll: f32,
 }
@@ -135,16 +138,16 @@ impl TreeScrollPhysics {
         self.last_wheel_at = Some(now);
         self.wheel_dir = dir;
 
-        let abs_lines = lines_y.abs();
-        let effective_lines = if abs_lines < 1.0 {
-            dir * abs_lines.powf(0.55)
+        let notches = lines_y.abs() / metrics.lines_per_notch.max(1.0);
+        let effective_notches = if notches < 1.0 {
+            dir * notches.powf(0.55)
         } else {
-            lines_y
+            dir * notches
         };
         let depth = metrics.depth_scale();
         let accel = 1.0 + self.wheel_streak * self.wheel_streak * (depth - 1.0);
-        let base_step = metrics.row_height.max(16.0) * WHEEL_ROWS_PER_LINE;
-        let target_y = effective_lines * base_step * accel;
+        let base_step = metrics.row_height.max(16.0) * WHEEL_ROWS_PER_NOTCH;
+        let target_y = effective_notches * base_step * accel;
         let gpui_base_y = lines_y * metrics.line_height.max(1.0);
         let extra_y = target_y - gpui_base_y;
 
@@ -266,6 +269,7 @@ mod tests {
         ScrollMetrics {
             row_height,
             line_height: 20.0,
+            lines_per_notch: 1.0,
             viewport_height,
             max_scroll,
         }
@@ -329,6 +333,28 @@ mod tests {
             "expected long throw, got {coast_dist}"
         );
         assert!(!p_huge.has_coast());
+    }
+
+    #[test]
+    fn a_wheel_notch_moves_as_far_whatever_lines_the_platform_gives_it() {
+        let now = Instant::now();
+        let travel = |lines_per_notch: f32| {
+            let list = ScrollMetrics {
+                lines_per_notch,
+                ..metrics(10_000)
+            };
+            let mut physics = TreeScrollPhysics::default();
+            let mut moved = 0.0_f32;
+            for step in 0..6_u64 {
+                let t = now + Duration::from_millis(step * 45);
+                let out = physics.on_scroll(&wheel(-lines_per_notch), list, t);
+                moved += out.extra_y - lines_per_notch * list.line_height;
+            }
+            (moved, physics.coast_velocity)
+        };
+        let (one, three) = (travel(1.0), travel(3.0));
+        assert!((one.0 - three.0).abs() < 0.5, "{one:?} against {three:?}");
+        assert!((one.1 - three.1).abs() < 0.5, "{one:?} against {three:?}");
     }
 
     #[test]

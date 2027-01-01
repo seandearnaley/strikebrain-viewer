@@ -34,7 +34,7 @@ pub(super) struct SmartViewsUi {
 
 impl ExplorerPanel {
     pub(super) fn render_smart_views(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let views = self.state.read(cx).smart_views().to_vec();
+        let views = self.state.read(cx).smart_views();
         if views.is_empty() {
             return None;
         }
@@ -270,7 +270,7 @@ impl ExplorerPanel {
     }
 
     pub(super) fn render_concepts(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let concepts = self.state.read(cx).concepts().to_vec();
+        let concepts = self.state.read(cx).concepts();
         if concepts.is_empty() {
             return None;
         }
@@ -743,8 +743,9 @@ mod tests {
     #[gpui_kit::test]
     fn enter_saves_a_new_name_and_escape_keeps_the_old_one(cx: &mut TestAppContext) {
         let (_dir, _state_dir, _state_path, handle, view) = open_smart_view_workspace(cx);
-        let (explorer, state) =
-            cx.read_entity(&view, |v, _| (v.explorer().clone(), v.state().clone()));
+        let (explorer, state) = cx.read_entity(&view, |v, _| {
+            (v.explorer_entity().clone(), v.state().clone())
+        });
         let (pinned, concept) = state.update(cx, |state, cx| {
             let view = crate::SavedSmartView {
                 query: "sunset".into(),
@@ -793,7 +794,8 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
 
-        let search_entity = cx.read_entity(&view, |v, cx| v.stage().read(cx).search().clone());
+        let search_entity =
+            cx.read_entity(&view, |v, cx| v.stage_entity().read(cx).search().clone());
         cx.update_window(handle, |_, w, cx| {
             search_entity.update(cx, |s, cx| {
                 s.set_query_for_test("sunset", w, cx);

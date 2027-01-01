@@ -7,12 +7,13 @@
 //! The file is the state's `current`. The stage reads its first 8 KB off
 //! the UI thread and shows it in the viewer the engine picks: an image
 //! (`stage/images.rs`), audio (`stage/audio.rs`), video (`stage/video.rs`),
-//! Markdown or code (`stage/text.rs`), or, for anything else, its name and
-//! size. Below the file, the file's place in
-//! the gallery ("2 / 3") while it is in the gallery, and with two or more
-//! files checked a grid button left of it that goes back to the gallery.
-//! With no file the stage draws nothing. While the gallery shows, the file
-//! view rests: nothing is read for it.
+//! a PDF (`stage/pdf.rs`), a table (`stage/table.rs`), a Mermaid diagram
+//! (`stage/mermaid.rs`), Markdown or code (`stage/text.rs`), or, for anything
+//! else, its name and size. Below the file, its place in the gallery
+//! ("2 / 3") while it is there, and with two or more files checked a grid
+//! button left of it that goes back to the gallery. With nothing to show, the
+//! stage welcomes or gives hints (`stage/empty.rs`). While the gallery shows,
+//! the file view rests: nothing is read for it.
 //!
 //! Loading: every read carries the tree and the file it was started for,
 //! and its result is dropped unless that is still the file asked for.
@@ -1225,6 +1226,7 @@ impl Stage {
         );
         self.mermaid_mode = MermaidMode::Source;
         self.content = self.show_text(file, stamp, &text, window, cx);
+        cx.notify();
         true
     }
 
@@ -1598,7 +1600,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, TestAppContext};
 
     use super::ocr::{ImageOcr, ImageText, NormRect, OcrLine};
     use super::{Content, File, Showing, Stage};
@@ -1611,6 +1614,30 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_diagram_left_for_another_file_is_released_and_draws_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = explorer::canonical(dir.path()).unwrap();
+        std::fs::write(root.join("flow.mmd"), "flowchart LR\nA --> B\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "notes").unwrap();
+        let (handle, view) = open_app(cx, root.clone(), Session::default());
+        let stage = view.read_with(cx, |v, _| v.stage_entity().clone());
+        for (name, drawn) in [
+            ("flow.mmd", Some("Flowchart")),
+            ("notes.txt", None),
+            ("flow.mmd", Some("Flowchart")),
+        ] {
+            click_row(cx, handle, &view, &root.join(name));
+            for _ in 0..3 {
+                cx.run_until_parked();
+                cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                    .unwrap();
+            }
+            let held = stage.read_with(cx, |s, cx| s.mermaid_file.read(cx).family_label());
+            assert_eq!(held.as_deref(), drawn, "{name}");
+        }
+    }
+
+    #[gpui_kit::test]
     fn rapid_image_switches_serialize_ocr_and_skip_intermediate_images(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = explorer::canonical(dir.path()).unwrap();
@@ -1619,7 +1646,7 @@ mod tests {
         write_png(&root, "c.png", 120);
 
         let (handle, view) = open_app(cx, root.clone(), Session::default());
-        let stage = view.read_with(cx, |v, _| v.stage().clone());
+        let stage = view.read_with(cx, |v, _| v.stage_entity().clone());
         let show_file = |cx: &mut TestAppContext, name: &str| {
             click_row(cx, handle, &view, &root.join(name));
             cx.run_until_parked();

@@ -220,11 +220,10 @@ impl Stage {
             return;
         }
         let matches = find_ranges(rendered.as_str(), query, case_insensitive);
-        let current = if matches.is_empty() {
-            0
-        } else {
-            self.find.markdown_current.min(matches.len() - 1)
-        };
+        let was = self.find.markdown_matches.get(self.find.markdown_current);
+        let was = was.map_or(0, |range| range.start);
+        let next = matches.partition_point(|range| range.start < was);
+        let current = if next < matches.len() { next } else { 0 };
         self.find.markdown_matches = matches;
         self.find.markdown_current = current;
         self.paint_markdown_matches(scroll, cx);

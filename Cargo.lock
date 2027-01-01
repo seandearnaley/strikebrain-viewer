@@ -2101,6 +2101,7 @@ dependencies = [
  "dunce",
  "fixedbitset",
  "icu_collator",
+ "icu_normalizer",
  "ignore",
  "log",
  "memchr",

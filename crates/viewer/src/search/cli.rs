@@ -11,6 +11,7 @@ use explorer::{Kind, KindFilter, NodeId, ScanOptions, compare_names, is_binary_e
 use serde::Serialize;
 
 use super::backend::encode_query_read_only;
+use super::backend::llama::sweep_killed_searches;
 use super::fts::{self, FtsHit};
 use super::hybrid::{
     EXACT_BASENAME_BONUS, FilenameHit, RRF_K, W_FILENAME, W_FTS, W_SEMANTIC, score_filename,
@@ -42,7 +43,12 @@ Options:
   --mode <MODE>            Match mode: hybrid, semantic, exact (default: hybrid)
   --sensitivity <LEVEL>    Semantic threshold: broad, balanced, strict (default: balanced)
   --limit <N>              Maximum results to return, 1..=200 (default: 20)
-  -h, --help               Print this help and exit";
+  -h, --help               Print this help and exit
+
+Exit codes:
+  0  The search ran, even if it found nothing
+  1  The search could not run; the error is on stderr
+  2  No folder searched is indexed, or --mode semantic could not use the model";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CliSearchArgs {
@@ -167,6 +173,7 @@ pub fn run_cli_search(args: &[OsString]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    sweep_killed_searches();
     let state_store = StateStore::in_config_dir();
     let saved = state_store.as_ref().and_then(StateStore::load);
     let store = super::store(state_store.as_ref());
@@ -1129,7 +1136,7 @@ fn rank_indexed_filenames(
     if trimmed.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let needle: String = trimmed.chars().flat_map(char::to_lowercase).collect();
+    let needle = explorer::lowercase(trimmed);
     let tokens: Vec<&str> = needle
         .split(|c: char| c.is_whitespace() || c == '/' || c == '\\')
         .filter(|s| !s.is_empty())
@@ -1178,8 +1185,8 @@ fn rank_indexed_filenames(
             if kind == KindFilter::Text && is_binary_extension(ext) {
                 continue;
             }
-            let lower_name: String = name.chars().flat_map(char::to_lowercase).collect();
-            let lower_rel: String = rel.chars().flat_map(char::to_lowercase).collect();
+            let lower_name = explorer::lowercase(name);
+            let lower_rel = explorer::lowercase(rel);
             let full_mask = token_mask(&lower_rel, &tokens);
             if full_mask != all_mask {
                 continue;
@@ -1839,6 +1846,32 @@ mod tests {
         assert_eq!(out.results.len(), 1);
         assert_eq!(out.results[0].path, ignored);
         assert!(!out.results[0].stale);
+    }
+
+    #[test]
+    fn a_filename_is_found_however_its_accents_are_stored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let root = explorer::canonical(tmp.path()).unwrap().join("notes");
+        fs::create_dir(&root).unwrap();
+        let name = "rene\u{301}.txt";
+        fs::write(root.join(name), "plain").unwrap();
+        seed_fts_for_test(&store, &root, &[(name, "plain")]).unwrap();
+
+        for query in ["ren\u{e9}", name] {
+            let args = CliSearchArgs {
+                folders: vec![root.clone()],
+                kind: KindFilter::All,
+                mode: SearchMode::Exact,
+                sensitivity: Sensitivity::Balanced,
+                limit: 5,
+                query: query.to_owned(),
+            };
+            let (out, _) = execute_cli_search(&args, Some(&store), None, |_, _, _| {
+                unreachable!("exact mode must not invoke semantic encoder")
+            });
+            assert_eq!(out.results.len(), 1, "{query:?}");
+        }
     }
 
     #[test]

@@ -310,6 +310,40 @@ fn a_page_that_stops_drawing_says_so_over_what_was_drawn_before(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn a_page_that_failed_is_tried_again_when_asked_and_not_on_every_layout(cx: &mut TestAppContext) {
+    let dir = folder(&[("notes.md", "# Notes")]);
+    let paper = dir.path().join("paper.pdf");
+    let aside = dir.path().join("aside.pdf");
+    write(dir.path(), "paper.pdf", plain_pdf(1));
+    let (handle, view) = open(cx, dir.path(), "paper.pdf");
+    let failed = |cx: &mut TestAppContext| {
+        settle(cx, handle);
+        label(cx, handle, ("pdf-page-unreadable", 0_usize)).is_some()
+    };
+    let fail = |cx: &mut TestAppContext| {
+        dispatch(cx, handle, OpenSearch);
+        press(cx, handle, "escape");
+        settle(cx, handle);
+        std::fs::rename(&paper, &aside).unwrap();
+        dispatch(cx, handle, ZoomIn);
+        assert!(failed(cx));
+        std::fs::rename(&aside, &paper).unwrap();
+    };
+    fail(cx);
+    crate::drag_divider(cx, handle, 380.);
+    assert!(failed(cx), "a layout alone asks for nothing");
+    dispatch(cx, handle, ZoomIn);
+    assert!(!failed(cx), "zooming");
+    fail(cx);
+    dispatch(cx, handle, Present);
+    assert!(!failed(cx), "presenting");
+    press(cx, handle, "escape");
+    fail(cx);
+    refresh(cx, &view);
+    assert!(!failed(cx), "refreshing");
+}
+
+#[gpui_kit::test]
 fn links_past_the_memory_kept_for_them_come_back_with_their_page(cx: &mut TestAppContext) {
     let address = format!("https://example.com/{}", "a".repeat(2_000));
     let target = format!("/Subtype/Link/A<</S/URI/URI({address})>>");

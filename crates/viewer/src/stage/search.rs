@@ -1371,6 +1371,8 @@ impl StageSearch {
             }
             if deleted_changed && !self.results.hits.is_empty() {
                 self.rebuild_visible_hits(cx);
+                self.select_chosen_or_best();
+                self.find_groups();
             }
             self.capture_browsed_folder(cx);
             return;
@@ -2484,12 +2486,12 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, App, AppContext as _, ClipboardEntry, ClipboardItem, Context, ElementId,
-        Entity, ExternalPaths, TestAppContext,
+        Entity, ExternalPaths, Role, TestAppContext,
     };
 
     use crate::stage::grouping::ResultGrouping;
-    use crate::state::AppState;
-    use crate::testing::{Indexed, along};
+    use crate::state::{AppState, DeleteVerb};
+    use crate::testing::{Indexed, along, press_and_release};
     use crate::{AppView, FolderLayout, Session, StageView};
 
     #[test]
@@ -2979,7 +2981,8 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        let search_entity = cx.read_entity(&view, |v, cx| v.stage().read(cx).search().clone());
+        let search_entity =
+            cx.read_entity(&view, |v, cx| v.stage_entity().read(cx).search().clone());
         cx.update_window(handle, |_, w, cx| {
             search_entity.update(cx, |s, cx| {
                 s.input
@@ -2991,6 +2994,80 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(cx.read_entity(&search_entity, |s, _| s.visible.len()), 5);
         ([dir, store], handle, search_entity)
+    }
+
+    #[gpui_kit::test]
+    fn a_result_deleted_while_another_is_open_leaves_the_groups_and_the_selection_right(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dirs, handle, search) = beach_search(cx);
+        search.update(cx, |s, cx| s.set_grouping(ResultGrouping::Stacks, cx));
+        cx.run_until_parked();
+        let (state, opened, gone) = search.update(cx, |s, cx| {
+            let last = s.visible.len() - 1;
+            s.open_hit(last, false, cx);
+            let gone = s.visible[0].path.clone();
+            (s.state.clone(), names_of(s).swap_remove(last), gone)
+        });
+        cx.run_until_parked();
+        state.update(cx, |state, cx| {
+            assert!(!state.shows_search());
+            state.begin_optimistic_delete(vec![gone], DeleteVerb::Trash, cx);
+        });
+        cx.run_until_parked();
+        state.update(cx, AppState::go_back);
+        cx.update_window(handle, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.read_entity(&search, |s, cx| {
+            assert!(s.state.read(cx).shows_search());
+            let names = names_of(s);
+            assert_eq!(s.selected.map(|ix| &names[ix]), Some(&opened));
+            let slots = s.groups.layout().unwrap().slots.iter();
+            let mut drawn: Vec<_> = slots.map(|slot| names.get(slot.item).cloned()).collect();
+            drawn.sort();
+            let tiles = ["beach_burst_1.jpg", "beach_studio_notes.txt"];
+            assert_eq!(drawn, tiles.map(|name| Some(name.to_owned())));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_result_no_folder_lists_has_file_commands_in_the_trees_order(cx: &mut TestAppContext) {
+        let (_dirs, handle, search) = beach_search(cx);
+        search.update(cx, |s, cx| s.apply_outcome(Ok(answer(s, &["a.txt"])), cx));
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.right_click(("search-hit", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            let items = w.within("popup-menu").find_all_by_role(Role::MenuItem);
+            let labels: Vec<_> = items.iter().filter_map(|item| item.label()).collect();
+            let commands = ["Cut", "Copy", "Move to…", "Rename…", "Move to Trash"];
+            assert_eq!(labels[4..9], commands, "{labels:?}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn one_image_not_scanned_is_counted_in_the_singular(cx: &mut TestAppContext) {
+        let (_dirs, handle, search) = beach_search(cx);
+        let mut status = |unscanned: usize| {
+            search.update(cx, |s, cx| {
+                s.results.unscanned_images = unscanned;
+                cx.notify();
+            });
+            cx.update_window(handle, |_, w, cx| {
+                w.render_frame(cx);
+                w.find("search-status").label().unwrap().to_owned()
+            })
+            .unwrap()
+        };
+        let one = status(1);
+        assert!(one.ends_with(" · 1 image not scanned"), "{one}");
+        let two = status(2);
+        assert!(two.ends_with(" · 2 images not scanned"), "{two}");
     }
 
     #[gpui_kit::test]
@@ -3019,6 +3096,49 @@ mod tests {
         scroll_down(cx);
         search.update(cx, |s, cx| s.set_layout(super::SearchLayout::List, cx));
         assert_eq!(scrolled(cx), gpui_kit::px(0.));
+    }
+
+    fn press_on_control(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        search: &Entity<super::StageSearch>,
+        nth: usize,
+        key: &'static str,
+    ) {
+        cx.update_window(handle, |_, w, cx| {
+            w.focus(&search.read(cx).focus_handle.clone(), cx);
+            w.render_frame(cx);
+            for _ in 0..nth {
+                w.focus_next(cx);
+            }
+        })
+        .unwrap();
+        press_and_release(cx, handle, key);
+    }
+
+    #[gpui_kit::test]
+    fn a_key_on_a_header_or_a_badge_acts_once(cx: &mut TestAppContext) {
+        const BADGE_AFTER_STEERING: usize = 4;
+        let (_dirs, handle, search) = beach_search(cx);
+        cx.update(App::clear_key_bindings);
+        search.update(cx, |s, cx| s.set_grouping(ResultGrouping::Stacks, cx));
+        cx.update_window(handle, |_, w, cx| {
+            search.update(cx, |s, cx| s.focus_results(w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for (key, slots) in [("enter", 5), ("space", 3)] {
+            press_on_control(cx, handle, &search, BADGE_AFTER_STEERING, key);
+            let shown = cx.read_entity(&search, |s, _| s.groups.layout().unwrap().slots.len());
+            assert_eq!(shown, slots, "{key}");
+        }
+        search.update(cx, |s, cx| s.set_grouping(ResultGrouping::Topics, cx));
+        cx.run_until_parked();
+        for (key, closes) in [("enter", true), ("space", false)] {
+            press_on_control(cx, handle, &search, 1, key);
+            let closed = cx.read_entity(&search, |s, _| s.groups.topic(0).unwrap().1);
+            assert_eq!(closed, closes, "{key}");
+        }
     }
 
     #[gpui_kit::test]
@@ -3121,7 +3241,7 @@ mod tests {
                 ("neg.txt", along(3, 4, 1.0)),
             ]);
             let (handle, view) = files.open(cx, FolderLayout::Gallery);
-            let search = cx.read_entity(&view, |v, cx| v.stage().read(cx).search().clone());
+            let search = cx.read_entity(&view, |v, cx| v.stage_entity().read(cx).search().clone());
             let mut trained = Self {
                 files,
                 concept: String::new(),
@@ -3427,7 +3547,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_result_heard_is_stopped_when_it_leaves_the_results(cx: &mut TestAppContext) {
         let (_dir, _store, handle, view) = open_seeded_similar_workspace(cx);
-        let search = cx.read_entity(&view, |v, cx| v.stage().read(cx).search().clone());
+        let search = cx.read_entity(&view, |v, cx| v.stage_entity().read(cx).search().clone());
         for cleared in [false, true] {
             trigger_find_similar_from_audio_stage(cx, handle, &view);
             let sound = search.update(cx, |s, cx| {

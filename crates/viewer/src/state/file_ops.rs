@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ pub(crate) enum DeleteVerb {
 pub(super) struct PendingDelete {
     id: u64,
     verb: DeleteVerb,
-    paths: Vec<PathBuf>,
+    paths: HashSet<PathBuf>,
     saved_checks: Vec<PathBuf>,
     saved_compare: Option<(Vec<PathBuf>, usize)>,
     auto_compare: Option<Vec<PathBuf>>,
@@ -45,25 +46,12 @@ impl PendingDelete {
 }
 
 pub(super) struct CompletedDelete {
-    paths: Vec<PathBuf>,
+    paths: HashSet<PathBuf>,
     root_gens: Vec<(PathBuf, u64)>,
 }
 
-fn path_within_any(path: &Path, roots: &[PathBuf]) -> bool {
-    roots
-        .iter()
-        .any(|root| path == root || path.starts_with(root))
-}
-
-fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut seen = std::collections::HashSet::with_capacity(paths.len());
-    let mut out = Vec::with_capacity(paths.len());
-    for path in paths {
-        if seen.insert(path.clone()) {
-            out.push(path);
-        }
-    }
-    out
+fn path_within_any(path: &Path, roots: &HashSet<PathBuf>) -> bool {
+    path.ancestors().any(|above| roots.contains(above))
 }
 
 fn format_delete_activity(ops: &[&PendingDelete]) -> Option<SharedString> {
@@ -77,7 +65,7 @@ fn format_delete_activity(ops: &[&PendingDelete]) -> Option<SharedString> {
     let all_trash = ops.iter().all(|op| op.verb == DeleteVerb::Trash);
     let all_perm = ops.iter().all(|op| op.verb == DeleteVerb::Permanent);
     if total == 1
-        && let Some(path) = ops.iter().find_map(|op| op.paths.first())
+        && let Some(path) = ops.iter().find_map(|op| op.paths.iter().next())
     {
         let name = display_name(path);
         let text = if all_trash {
@@ -201,7 +189,7 @@ impl AppState {
             return false;
         }
         let tree = self.explorer.as_ref().map(explorer::Explorer::tree);
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut unique = Vec::with_capacity(crate::stage::compare::MAX_COMPARE_PANES);
         let mut total = 0usize;
         for path in paths {
@@ -491,13 +479,6 @@ impl AppState {
     }
 
     #[must_use]
-    pub(crate) fn active_delete_activity(&self) -> Option<SharedString> {
-        let slow: Vec<&PendingDelete> =
-            self.in_flight_deletes.iter().filter(|op| op.slow).collect();
-        format_delete_activity(&slow)
-    }
-
-    #[must_use]
     pub(crate) fn active_delete_activity_for(&self, root: Option<&Path>) -> Option<SharedString> {
         let slow: Vec<&PendingDelete> = self
             .in_flight_deletes
@@ -515,7 +496,7 @@ impl AppState {
         verb: DeleteVerb,
         cx: &mut Context<Self>,
     ) -> u64 {
-        let paths = dedup_paths(paths);
+        let paths: HashSet<PathBuf> = paths.into_iter().collect();
         let op_id = self.next_delete_op_id;
         self.next_delete_op_id = self.next_delete_op_id.wrapping_add(1);
 
@@ -614,10 +595,11 @@ impl AppState {
             return;
         };
         let pending = self.in_flight_deletes.remove(pos);
-        let failed: Vec<PathBuf> = pending
+        let succeeded: HashSet<PathBuf> = succeeded.iter().cloned().collect();
+        let failed: HashSet<PathBuf> = pending
             .paths
             .into_iter()
-            .filter(|p| !path_within_any(p, succeeded))
+            .filter(|p| !path_within_any(p, &succeeded))
             .collect();
 
         if !succeeded.is_empty() {
@@ -634,7 +616,7 @@ impl AppState {
                 .collect();
             if !root_gens.is_empty() {
                 self.completed_deletes.push(CompletedDelete {
-                    paths: succeeded.to_vec(),
+                    paths: succeeded,
                     root_gens,
                 });
             }
@@ -712,10 +694,11 @@ impl AppState {
         if restored.is_empty() || self.completed_deletes.is_empty() {
             return;
         }
+        let restored: HashSet<PathBuf> = restored.iter().cloned().collect();
         let mut changed = false;
         for entry in &mut self.completed_deletes {
             let before = entry.paths.len();
-            entry.paths.retain(|p| !path_within_any(p, restored));
+            entry.paths.retain(|p| !path_within_any(p, &restored));
             changed |= entry.paths.len() != before;
         }
         self.completed_deletes
@@ -906,6 +889,17 @@ mod tests {
     use super::*;
     use crate::Launch;
     use gpui_kit::{AppContext as _, TestAppContext};
+
+    #[test]
+    fn a_path_is_looked_up_with_the_folders_above_it_however_many_are_deleted() {
+        let many = (0..60_000).map(|n| PathBuf::from(format!("/photos/{n}.jpg")));
+        let many: HashSet<PathBuf> = many.chain([PathBuf::from("/trip")]).collect();
+        assert!(many.iter().all(|path| path_within_any(path, &many)));
+        assert!(path_within_any(Path::new("/trip/day/1.jpg"), &many));
+        for other in ["/photos", "/trip.jpg", "/photos/1", "/"] {
+            assert!(!path_within_any(Path::new(other), &many), "{other}");
+        }
+    }
 
     #[gpui_kit::test]
     fn clipboard_clear_only_clears_matching_generation(cx: &mut TestAppContext) {

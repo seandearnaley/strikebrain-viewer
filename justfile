@@ -42,10 +42,10 @@ cov:
     cargo llvm-cov nextest -p explorer --fail-under-lines 90 --show-missing-lines
 
 # Informational, not part of `check`.
-# Line coverage report for viewer's non-UI logic (audio, file_ops, metadata, persist, search, update, video).
+# Line coverage report for viewer's non-UI logic (audio, commands, file_ops, mcp, metadata, pdf, persist, search, update, video).
 [env("CARGO_BUILD_WARNINGS", "deny")]
 cov-viewer:
-    cargo llvm-cov nextest -p viewer --lib --ignore-filename-regex 'crates[\\/]viewer[\\/]src[\\/]((app|assets|columns|context_menu|drag|explorer_panel|keys|launch|lib|main|menus|row|stage|state|testing|theme|title_bar)(\.rs|[\\/])|search[\\/]parity_bench\.rs|update[\\/]test_server\.rs|.*[\\/]tests(\.rs|[\\/].*))'
+    cargo llvm-cov nextest -p viewer --lib --ignore-filename-regex 'crates[\\/]viewer[\\/]src[\\/]((app|assets|columns|context_menu|drag|explorer_panel|keys|launch|lib|main|menus|quick|row|stage|state|testing|theme|title_bar)(\.rs|[\\/])|commands[\\/](dispatch|palette|shortcuts_dialog)\.rs|mcp[\\/](bridge|dialog)\.rs|search[\\/]parity_bench\.rs|update[\\/]test_server\.rs|.*[\\/]tests(\.rs|[\\/].*))'
 
 # Not part of `check`. Pass flags such as `-p explorer` or `--in-diff <file>`.
 # Mutation testing over pure engine, mermaid, and non-UI viewer logic (`.cargo/mutants.toml`).

@@ -56,6 +56,45 @@ fn first_launch_shows_welcome_stage_tips_and_add_folder_cta(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn key_hints_follow_the_persons_shortcuts(cx: &mut TestAppContext) {
+    let (modifier, plus) = if cfg!(target_os = "macos") {
+        ("⌘", "")
+    } else {
+        ("Ctrl", "+")
+    };
+    let keys = |key: &str| Some(format!("{modifier}{plus}{key}"));
+    let dir = folder(&[("notes.md", "# Hello")]);
+    let shown = |cx: &mut TestAppContext, launch: Launch, keymap: &str, hint: &'static str| {
+        let (handle, _view) = open_app(cx, launch);
+        let path = dir.path().join("keymap.json");
+        let file = format!(r#"{{"version": 1, "overrides": [{keymap}]}}"#);
+        std::fs::write(&path, file).unwrap();
+        cx.update(|cx| viewer::load_keymap_file(path, cx));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let found = window.try_find(hint)?;
+            found.label().map(str::to_owned)
+        })
+        .unwrap()
+    };
+    let none = "";
+    let search = r#"{"command": "search.open", "keys": "f9"}"#;
+    let unbound = r#"{"command": "search.open", "keys": null},
+        {"command": "workspace.add_folder", "keys": null}"#;
+    let atlas = r#"{"command": "view.folder_atlas", "keys": "f8"}"#;
+    let folders = || Launch::Folders(vec![dir.path().to_owned()]);
+    for hint in ["title-search-key", "key-search"] {
+        assert_eq!(shown(cx, folders(), none, hint), keys("K"), "{hint}");
+        assert_eq!(shown(cx, folders(), search, hint).as_deref(), Some("F9"));
+        assert_eq!(shown(cx, folders(), unbound, hint), None, "{hint}");
+    }
+    assert_eq!(shown(cx, Launch::Empty, none, "key-add-folder"), keys("O"));
+    assert_eq!(shown(cx, Launch::Empty, unbound, "key-add-folder"), None);
+    assert_eq!(shown(cx, Launch::Empty, none, "key-layouts"), keys("1–4"));
+    assert_eq!(shown(cx, Launch::Empty, atlas, "key-layouts"), None);
+}
+
+#[gpui_kit::test]
 fn hiding_and_showing_welcome_tips_persists_across_relaunches(cx: &mut TestAppContext) {
     let state_dir = tempfile::tempdir().unwrap();
     let store = StateStore::at(state_dir.path().join("state.json"));

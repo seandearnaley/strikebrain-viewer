@@ -589,6 +589,7 @@ impl Index {
                  y REAL NOT NULL,
                  PRIMARY KEY(scope, path)
              ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS atlas_coords_path ON atlas_coords(path);
              CREATE TABLE IF NOT EXISTS failed_files(
                  path TEXT PRIMARY KEY,
                  size INTEGER NOT NULL,
@@ -609,6 +610,7 @@ impl Index {
              ) WITHOUT ROWID;",
         )?;
         verify_or_seed_meta(&tx, profile)?;
+        forget_checks_of_another_version(&tx)?;
         tx.execute(
             "INSERT OR IGNORE INTO source VALUES(1,?)",
             [root.to_string_lossy().as_ref()],
@@ -625,7 +627,6 @@ impl Index {
         })
     }
 
-    /// Starts a batched WAL write transaction if one is not already open.
     pub(super) fn begin_batch(&mut self) -> Result<()> {
         if !self.in_batch {
             self.db.execute_batch("BEGIN IMMEDIATE")?;
@@ -634,7 +635,6 @@ impl Index {
         Ok(())
     }
 
-    /// Commits any open batched WAL write transaction.
     pub(super) fn commit_batch(&mut self) -> Result<()> {
         if self.in_batch {
             self.db.execute_batch("COMMIT")?;
@@ -710,9 +710,6 @@ impl Index {
         read_entries(&self.db, &self.root, &self.root)
     }
 
-    /// Evicts the rows of files this session has not seen, once the inventory
-    /// is finished. Returns the absolute paths pruned from the index so readers
-    /// can reconcile incrementally without reloading SQLite.
     pub(super) fn keep_folder(&self, folder: &str) -> Result<()> {
         let inside = keys_inside(folder, std::path::MAIN_SEPARATOR);
         for table in [
@@ -732,6 +729,9 @@ impl Index {
         Ok(())
     }
 
+    /// Evicts the rows of files this session has not seen, once the inventory
+    /// is finished. Returns the absolute paths pruned from the index so readers
+    /// can reconcile incrementally without reloading SQLite.
     pub(super) fn reconcile(&mut self) -> Result<Vec<PathBuf>> {
         self.commit_batch()?;
         let tx = self.db.transaction()?;
@@ -747,9 +747,7 @@ impl Index {
         tx.execute_batch(
             "DELETE FROM partial_text;
              DELETE FROM failed_files WHERE path NOT IN (SELECT path FROM seen);
-             DELETE FROM media_metadata_checked
-             WHERE path NOT IN (SELECT path FROM seen)
-                OR path IN (SELECT path FROM files);",
+             DELETE FROM media_metadata_checked WHERE path NOT IN (SELECT path FROM seen);",
         )?;
         fts::reconcile_text(&tx)?;
         for key in &removed_keys {
@@ -836,20 +834,24 @@ impl Index {
         let stamp = stamp(&meta)?;
         let size = i64::try_from(meta.len())?;
         let mut has_text = false;
+        let mut opens = true;
         if kind == MediaKind::Image {
             if fts::has_current_text(&self.db, key, size, stamp, kind)? {
                 has_text = true;
-            } else if let Some(prompt) = crate::metadata::extract_searchable_prompt_text(path) {
-                fts::upsert_text(&self.db, key, size, stamp, kind, &prompt)?;
-                has_text = true;
-            } else {
-                fts::delete_text(&self.db, key)?;
+            } else if !self.found_without_text(key, size, stamp)? {
+                if let Some(prompt) = crate::metadata::extract_searchable_prompt_text(path) {
+                    fts::upsert_text(&self.db, key, size, stamp, kind, &prompt)?;
+                    has_text = true;
+                } else {
+                    fts::delete_text(&self.db, key)?;
+                    opens = open_regular(path).is_ok();
+                }
             }
         } else {
             backfill_lexical(&self.db, &self.cancel, kind, path, key, size, stamp)?;
             has_text = fts::has_current_text(&self.db, key, size, stamp, kind)?;
         }
-        if has_text {
+        if has_text || !opens {
             self.db
                 .prepare_cached("DELETE FROM media_metadata_checked WHERE path = ?1")?
                 .execute([key])?;
@@ -867,6 +869,15 @@ impl Index {
             )?
             .execute(params![key, size, stamp])?;
         Ok(())
+    }
+
+    fn found_without_text(&self, key: &str, size: i64, stamp: i64) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT 1 FROM media_metadata_checked WHERE path = ?1 AND size = ?2 AND mtime = ?3",
+            )?
+            .exists(params![key, size, stamp])?)
     }
 
     /// Probes one file against the warm in-memory snapshot and any
@@ -1340,13 +1351,13 @@ impl Index {
                 soundtrack as i64,
                 vision_tokens,
             ])?;
-        // Its place in every Atlas scope was for what the file held before.
         self.db
             .prepare_cached("DELETE FROM failed_files WHERE path = ?")?
             .execute([key])?;
         self.db
             .prepare_cached("DELETE FROM media_metadata_checked WHERE path = ?")?
             .execute([key])?;
+        // Its place in every Atlas scope was for what the file held before.
         self.db
             .prepare_cached("DELETE FROM atlas_coords WHERE path = ?")?
             .execute([key])?;
@@ -1521,6 +1532,21 @@ fn file_meta_stamp(path: &Path) -> FileMetaStamp {
     }
 }
 
+const SNAPSHOT_DIR_PREFIX: &str = "strikebrain-viewer-ro";
+pub(super) const KEY_DIR_PREFIX: &str = "strikebrain-viewer-cli";
+
+pub(super) fn private_temp_dir_maker(name: &str) -> Option<u32> {
+    let (pid, tag) = [SNAPSHOT_DIR_PREFIX, KEY_DIR_PREFIX]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix)?.strip_prefix('-'))?
+        .split_once('-')?;
+    let maker: u32 = pid.parse().ok()?;
+    let as_made = maker.to_string() == pid
+        && tag.len() == 32
+        && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    as_made.then_some(maker)
+}
+
 pub(super) fn create_private_temp_dir(prefix: &str) -> Result<PathBuf> {
     let base = std::env::temp_dir();
     let pid = std::process::id();
@@ -1576,7 +1602,7 @@ fn open_temp_snapshot_inner(path: &Path, mut before_wal_copy: impl FnMut()) -> R
     for _ in 0..5 {
         let db_before = file_meta_stamp(path);
         let wal_before = file_meta_stamp(&wal_path);
-        let temp_dir = create_private_temp_dir("strikebrain-viewer-ro")?;
+        let temp_dir = create_private_temp_dir(SNAPSHOT_DIR_PREFIX)?;
         let copy_db = temp_dir.join("index.sqlite");
         let copy_wal = sqlite_sidecar_path(&copy_db, "-wal");
         let copied = (|| -> Result<bool> {
@@ -1779,7 +1805,8 @@ pub(super) fn open_indexed_roots_read_only(
     out
 }
 
-fn scope_bounds(root: &Path, scope: &Path) -> Result<Option<(String, String)>> {
+/// The keys between which everything inside `scope` lies, or none for all of `root`.
+pub(super) fn scope_bounds(root: &Path, scope: &Path) -> Result<Option<(String, String)>> {
     let relative = scope
         .strip_prefix(root)
         .context("Search scope outside index root")?
@@ -2171,6 +2198,19 @@ fn verify_or_seed_meta(tx: &rusqlite::Transaction<'_>, profile: ModelProfile) ->
     Ok(())
 }
 
+/// Another version of the app may find text where this one found none.
+fn forget_checks_of_another_version(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    const CHECKED_BY: &str = "metadata_checked_by";
+    if stored_meta(tx, CHECKED_BY)?.as_deref() != Some(APP_VERSION) {
+        tx.execute("DELETE FROM media_metadata_checked", [])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO index_meta(key, value) VALUES(?1, ?2)",
+            [CHECKED_BY, APP_VERSION],
+        )?;
+    }
+    Ok(())
+}
+
 fn meta_matches(db: &Connection, profile: ModelProfile) -> Result<bool> {
     for (key, expected) in expected_meta(profile) {
         if stored_meta(db, key)? != Some(expected) {
@@ -2181,27 +2221,16 @@ fn meta_matches(db: &Connection, profile: ModelProfile) -> Result<bool> {
 }
 
 pub(super) fn read_entries(db: &Connection, root: &Path, scope: &Path) -> Result<Vec<Entry>> {
-    let relative = scope
-        .strip_prefix(root)?
-        .to_str()
-        .context("Invalid search scope")?;
     let select = "SELECT path, vectors, size, mtime, media_kind, spans_ms FROM files";
     let mut stmt;
-    let mut rows = if relative.is_empty() {
-        stmt = db.prepare(&format!("{select} ORDER BY path"))?;
-        stmt.query([])?
-    } else {
-        // Paths are SQLite BINARY text keys. Bound the primary-key scan to descendants,
-        // including literal wildcard characters and excluding siblings with the same prefix.
-        let separator = std::path::MAIN_SEPARATOR;
-        let after = char::from_u32(u32::from(separator) + 1).expect("path separator is ASCII");
+    let mut rows = if let Some((lo, hi)) = scope_bounds(root, scope)? {
         stmt = db.prepare(&format!(
             "{select} WHERE path >= ? AND path < ? ORDER BY path"
         ))?;
-        stmt.query(params![
-            format!("{relative}{separator}"),
-            format!("{relative}{after}")
-        ])?
+        stmt.query([lo, hi])?
+    } else {
+        stmt = db.prepare(&format!("{select} ORDER BY path"))?;
+        stmt.query([])?
     };
     let mut entries = Vec::new();
     while let Some(row) = rows.next()? {
@@ -2303,6 +2332,10 @@ pub(super) fn stamp(meta: &Metadata) -> Result<i64> {
         Err(before) => -i128::try_from(before.duration().as_nanos())?,
     };
     Ok(i64::try_from(nanos)?)
+}
+
+pub(super) fn file_stamp(meta: &Metadata) -> i64 {
+    stamp(meta).unwrap_or(0)
 }
 
 fn keys_inside(folder: &str, separator: char) -> String {
@@ -2952,6 +2985,121 @@ mod library_tests {
         .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].hit.path, changed);
+    }
+
+    /// A `tEXt` chunk holds a prompt; any other kind is skipped.
+    fn png_with_chunk(kind: [u8; 4]) -> Vec<u8> {
+        let text = b"parameters\0a lighthouse at dusk\nSteps: 20, Sampler: Euler";
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(u32::try_from(text.len()).unwrap().to_be_bytes());
+        png.extend(kind);
+        png.extend(text);
+        png.extend([0; 4]);
+        png
+    }
+
+    fn write_as_of(path: &Path, bytes: &[u8], modified: std::time::SystemTime) {
+        fs::write(path, bytes).unwrap();
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    fn image_text_after_a_pass(store: &Path, image: &Path) -> Option<String> {
+        let mut db = Index::open(store, ModelProfile::BalancedQ8, image.parent()?).unwrap();
+        db.index_media_metadata_only(image, MediaKind::Image)
+            .unwrap();
+        db.reconcile().unwrap();
+        let meta = fs::symlink_metadata(image).unwrap();
+        let size = i64::try_from(meta.len()).unwrap();
+        lookup_text(&db.db, "still.png", size, stamp(&meta).unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_that_could_not_be_opened_is_opened_again() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("images");
+        fs::create_dir(&root).unwrap();
+        let store = tmp.path().join("store");
+        let image = root.join("still.png");
+        fs::write(&image, png_with_chunk(*b"tEXt")).unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(image_text_after_a_pass(&store, &image), None);
+
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).unwrap();
+        let text = image_text_after_a_pass(&store, &image).unwrap();
+        assert!(text.contains("lighthouse"), "{text}");
+    }
+
+    #[test]
+    fn an_image_without_text_is_opened_again_only_by_another_version() {
+        for has_vectors in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("images");
+            fs::create_dir(&root).unwrap();
+            let store = tmp.path().join("store");
+            let image = root.join("still.png");
+            let profile = ModelProfile::BalancedQ8;
+            let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            write_as_of(&image, &png_with_chunk(*b"noNe"), modified);
+            if has_vectors {
+                let mut db = Index::open(&store, profile, &root).unwrap();
+                db.vectors(&image, |_| Ok(vec![0.5; WIDTH])).unwrap();
+            }
+            assert_eq!(image_text_after_a_pass(&store, &image), None);
+
+            write_as_of(&image, &png_with_chunk(*b"tEXt"), modified);
+            assert_eq!(
+                image_text_after_a_pass(&store, &image),
+                None,
+                "vectors: {has_vectors}"
+            );
+
+            Index::open(&store, profile, &root)
+                .unwrap()
+                .db
+                .execute(
+                    "UPDATE index_meta SET value = '0.0.1' WHERE value = ?1",
+                    [APP_VERSION],
+                )
+                .unwrap();
+            let text = image_text_after_a_pass(&store, &image).unwrap();
+            assert!(text.contains("lighthouse"), "{text}");
+            assert_eq!(
+                library_entries(&store, profile, &root, &root)
+                    .unwrap()
+                    .len(),
+                usize::from(has_vectors)
+            );
+        }
+    }
+
+    #[test]
+    fn places_in_the_atlas_are_dropped_by_path_without_a_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = || Index::open(tmp.path(), ModelProfile::BalancedQ8, tmp.path()).unwrap();
+        let plan = |index: &Index| -> String {
+            index
+                .db
+                .query_row(
+                    "EXPLAIN QUERY PLAN DELETE FROM atlas_coords WHERE path = ?1",
+                    ["a.png"],
+                    |row| row.get(3),
+                )
+                .unwrap()
+        };
+        let index = open();
+        assert!(plan(&index).starts_with("SEARCH"), "{}", plan(&index));
+
+        index
+            .db
+            .execute_batch("DROP INDEX atlas_coords_path")
+            .unwrap();
+        assert!(plan(&index).starts_with("SCAN"), "{}", plan(&index));
+        drop(index);
+        let reopened = plan(&open());
+        assert!(reopened.starts_with("SEARCH"), "an older store: {reopened}");
     }
 
     #[test]
