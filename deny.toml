@@ -12,16 +12,15 @@ targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-lin
 # Defaults kept: any vulnerability fails; unmaintained or unsound fails for direct dependencies.
 yanked = "deny"
 # Temporary exceptions for crates under GPUI that already pull in affected Linux
-# D-Bus crates; any new dependent still fails. Drop the RUSTSEC-2026-0724 zbus 6
-# line once 6.9.0 leaves the cooldown on 2027-01-02 and the rest once zbus 5.19.1
-# leaves on 2027-01-04. Drop RUSTSEC-2026-0740 and RUSTSEC-2026-0741 once zbus
-# 5.19.2, zbus 6.10.0, and zvariant 5.15.2 leave the cooldown on 2027-01-05.
+# D-Bus crates; any new dependent still fails. RUSTSEC-2026-0724 is left for
+# zbus 5 alone: drop it once zbus 5.19.1 leaves the cooldown on 2027-01-04.
+# Drop RUSTSEC-2026-0740 and RUSTSEC-2026-0741 once zbus 5.19.2, zbus
+# 6.10.0, and zvariant 5.15.2 leave the cooldown on 2027-01-05.
 # Drop RUSTSEC-2026-0751 and RUSTSEC-2026-0752 once zgvariant 2.1.0, zbus 5.19.3
 # and zbus 6.12.0 leave the cooldown on 2027-01-07.
 ignore = [
-    { id = "RUSTSEC-2026-0724", reason = "Linux only, denial of service only: a local D-Bus peer can cut the app off from the bus. Both fixes (zbus 6.9.0 and 5.19.1) are inside the 7-day cooldown", allow = [
+    { id = "RUSTSEC-2026-0724", reason = "Linux only, denial of service only: a local D-Bus peer can cut the app off from the bus. Only zbus 5 is left; its fix (5.19.1) is inside the 7-day cooldown until 2027-01-04", allow = [
         "accesskit_unix@0.22.1", "ashpd@0.13.13", "atspi-common@0.13.0", "atspi-proxies@0.13.0",
-        "ashpd@0.14.3", "notify-rust@4.19.1", "oo7@0.7.3",
     ] },
     { id = "RUSTSEC-2026-0740", reason = "Linux only, denial of service only: a local D-Bus peer can disconnect or allocate memory on the bus. Both fixes (zbus 6.10.0 and 5.19.2) are inside the 7-day cooldown until 2027-01-05", allow = [
         "accesskit_unix@0.22.1", "ashpd@0.13.13", "atspi-common@0.13.0", "atspi-proxies@0.13.0",
