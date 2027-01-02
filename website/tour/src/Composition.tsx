@@ -1,4 +1,3 @@
-import { Field } from "./Field";
 import { loadFont } from "@remotion/fonts";
 import {
   AbsoluteFill,
@@ -47,9 +46,9 @@ const Line = ({ text }: { text: string }) => {
         top: 63,
         left: 100,
         width: 1730,
-        color: "white",
+        color: "#f0eeeb",
         fontSize: 73,
-        fontWeight: 650,
+        fontWeight: 560,
         letterSpacing: "-0.048em",
         lineHeight: 1.12,
         display: "flex",
@@ -74,13 +73,13 @@ const Rail = () => {
         top: 1017,
         right: 55,
         height: 4,
-        background: "#ffffff29",
+        background: "#ffffff1f",
         opacity: interpolate(f, [41, 67], [0, 1], clamp),
       }}
     >
       <div
         style={{
-          background: "#FF2E93",
+          background: "#f0eeeb",
           width: (100 * f) / 2040 + "%",
           height: 4,
         }}
@@ -94,10 +93,9 @@ const Finale = () => {
   return (
     <AbsoluteFill
       style={{
-        color: "white",
+        color: "#f0eeeb",
         alignItems: "center",
         justifyContent: "center",
-        background: "linear-gradient(#02071933,#02071922)",
       }}
     >
       <Img
@@ -114,7 +112,7 @@ const Finale = () => {
         style={{
           fontSize: 142,
           letterSpacing: "-0.069em",
-          fontWeight: 720,
+          fontWeight: 560,
           margin: "10px 0 26px",
           lineHeight: 1.1,
           translate: interpolate(f, [0, 22], ["0px 34px", "0px 0px"], clamp),
@@ -127,7 +125,7 @@ const Finale = () => {
         style={{
           fontSize: 54,
           letterSpacing: "-0.028em",
-          fontWeight: 510,
+          fontWeight: 420,
           opacity: interpolate(f, [10, 27], [0, 1], clamp),
         }}
       >
@@ -141,15 +139,9 @@ export const Walkthrough = () => {
   const { fps } = useVideoConfig();
   return (
     <AbsoluteFill
-      style={{ background: "#060811", fontFamily: "Geist, sans-serif" }}
+      style={{ background: "#2a2724", fontFamily: "Geist, sans-serif" }}
     >
-      <Field />
       <Sequence durationInFrames={68 * fps} name="Expedition">
-        <AbsoluteFill
-          style={{
-            background: "linear-gradient(#02081ccc, #080b1959 56%, #04060bf9)",
-          }}
-        />
         <Track name="Viewer">
           <Sequence name="The folder" durationInFrames={9 * fps}>
             <Browse />

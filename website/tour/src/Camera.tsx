@@ -141,7 +141,7 @@ export function Camera({
           borderRadius: 22,
           overflow: "hidden",
           background: "#191817",
-          boxShadow: "0 0 0 2px #ffffff38,0 30px 70px #03040980",
+          boxShadow: "0 0 0 2px #ffffff1f,0 30px 70px #0f0d0b80",
         }}
       >
         <div

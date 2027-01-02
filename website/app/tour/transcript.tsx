@@ -1,7 +1,10 @@
 import Link from "next/link";
 
+import { source } from "../../lib/captures.ts";
 import { chapters, timestamp } from "../../lib/chapters.ts";
 import { media } from "../../lib/media.ts";
+import { Footer } from "../footer.tsx";
+import { Header } from "../header.tsx";
 
 const Chapter = ({ index }: { index: number }) => {
   const { start } = chapters[index];
@@ -12,16 +15,7 @@ export const Transcript = () => (
     <a className="skip" href="#main">
       Skip to content
     </a>{" "}
-    <header className="mast wrap">
-      {" "}
-      <Link className="brand" href="/">
-        <picture>
-          <img src="/media/mark.svg" alt="" width="44" height="44" />
-        </picture>
-        Strikebrain Viewer
-      </Link>{" "}
-      <Link href="/#features">Features</Link>{" "}
-    </header>{" "}
+    <Header />
     <main id="main" className="transcript">
       {" "}
       <h1>Tour transcript</h1>{" "}
@@ -65,11 +59,12 @@ export const Transcript = () => (
       </h2>{" "}
       <p>
         {" "}
-        The <a href={media("pdf.webp")}>PDF field guide</a> opens on the western
-        ridge. The next file is a Markdown note with a Mermaid diagram of the
-        route. Viewer shows the <a href={media("table.webp")}>CSV as a table</a>
-        , switches to the original text and opens the{" "}
-        <a href={media("code.webp")}>Rust source</a> for an ascent
+        The <a href={source("pdf", "wide", "dark")}>PDF field guide</a> opens on
+        the western ridge. The next file is a Markdown note with a Mermaid
+        diagram of the route. Viewer shows the{" "}
+        <a href={source("table", "wide", "dark")}>CSV as a table</a>, switches
+        to the original text and opens the{" "}
+        <a href={source("code", "wide", "dark")}>Rust source</a> for an ascent
         calculation.{" "}
       </p>{" "}
       <h2>
@@ -153,5 +148,6 @@ export const Transcript = () => (
         and choose Images.{" "}
       </p>{" "}
     </main>
+    <Footer />
   </>
 );

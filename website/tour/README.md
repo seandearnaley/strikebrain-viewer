@@ -7,7 +7,7 @@ npm ci
 npm run dev
 ```
 
-Choose **Expedition** in Studio. [Composition.tsx](src/Composition.tsx) holds sequences and editable titles. [Scenes.tsx](src/Scenes.tsx) chooses the captures and defines camera and pointer keyframes in seconds relative to each scene. The positions are logical app pixels, rendered at twice that size. [Camera.tsx](src/Camera.tsx) interpolates the viewport and cursor over the captured screens. [Field.tsx](src/Field.tsx) drives the shared [canvas animation](../lib/field.ts) from the frame number. Keep the sibling lib folder beside the tour when moving the project. See [capture notes](../ARTWORK.md) for the source material.
+Choose **Expedition** in Studio. [Composition.tsx](src/Composition.tsx) holds sequences and editable titles. [Scenes.tsx](src/Scenes.tsx) chooses the captures and defines camera and pointer keyframes in seconds relative to each scene. The positions are logical app pixels, rendered at twice that size. [Camera.tsx](src/Camera.tsx) interpolates the viewport and cursor over the captured screens. See [capture notes](../ARTWORK.md) for the source material.
 
 ## Render
 

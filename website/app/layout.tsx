@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   metadataBase: new URL("https://strikebrain.brainstrike.ai"),
   title: "Strikebrain Viewer — Native file viewer for macOS, Windows and Linux",
   description:
-    "Explore images, audio, video, documents and code together. A free native Rust viewer with optional on-device semantic search for macOS, Windows and Linux.",
+    "Open a whole folder of photos, sound, video, PDFs, notes, tables and code in one fast native window. Free for macOS, Windows and Linux, with optional on-device search by meaning.",
   icons: { icon: "/favicon.svg", apple: "/apple-touch-icon.png" },
   openGraph: {
     images: [
@@ -20,7 +20,13 @@ export const metadata: Metadata = {
     ],
   },
 };
-export const viewport: Viewport = { themeColor: "#030d31" };
+export const viewport: Viewport = {
+  colorScheme: "light dark",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#fdfdfc" },
+    { media: "(prefers-color-scheme: dark)", color: "#191715" },
+  ],
+};
 export default function Layout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
