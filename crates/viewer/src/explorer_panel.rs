@@ -123,7 +123,7 @@ pub(crate) struct ExplorerPanel {
     hovered_row: Option<usize>,
     content: content::Content,
     smart_views: smart_views::SmartViewsUi,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 impl EventEmitter<IndexEvent> for ExplorerPanel {}
@@ -163,69 +163,19 @@ impl ExplorerPanel {
             state.probe_top_row(Rc::new(move |rows| top_index(&probe, rows)));
         });
         let content = content::Content::new(session, cx);
+        content.set_in_background(!window.is_window_active());
         let subscriptions = [
+            cx.observe_window_activation(window, |this, window, _| {
+                this.content.set_in_background(!window.is_window_active());
+            }),
             cx.subscribe(
                 &state,
                 |this, _, event: &crate::state::LibraryChange, cx| this.library_changed(event, cx),
             ),
             cx.observe(&state, |_, _, cx| cx.notify()),
-            cx.subscribe_in(
-                &state,
-                window,
-                |this, _, event: &StateEvent, window, cx| match event {
-                    StateEvent::RowsReplaced => {
-                        this.scroll_physics.stop_coast();
-                        this.reveal_focus(cx);
-                        this.sync_priority_focus(cx);
-                    }
-                    StateEvent::CurrentMoved => {
-                        this.scroll_physics.stop_coast();
-                        this.reveal_current(cx);
-                        this.sync_priority_focus(cx);
-                    }
-                    StateEvent::TopRow(row) => {
-                        this.scroll_physics.stop_coast();
-                        // Strict: at the top even when it is already on screen.
-                        this.scroll.scroll_to_item_strict(*row, ScrollStrategy::Top);
-                    }
-                    StateEvent::RowsMoved {
-                        top,
-                        rows_before,
-                        focus_before,
-                    } => {
-                        this.scroll_physics.stop_coast();
-                        this.rows_moved(*top, *rows_before, *focus_before, cx);
-                    }
-                    StateEvent::FilterSynced => {
-                        let query = this.state.read(cx).query().to_owned();
-                        this.filter.update(cx, |input, cx| {
-                            if input.value().as_ref() != query {
-                                input.set_value(query, window, cx);
-                            }
-                        });
-                    }
-                    StateEvent::InlineRenamePending => {
-                        if let Some(path) = this
-                            .state
-                            .update(cx, |state, _| state.take_pending_inline_rename())
-                            && !AppView::editing_text_or_dialog(window, cx)
-                            && !this.begin_inline_rename(path.clone(), window, cx)
-                        {
-                            this.state.update(cx, |_, cx| {
-                                AppState::request_file_op(FileOpRequest::Rename(path), cx);
-                            });
-                        }
-                    }
-                    // The gallery's, search's, and the window's own.
-                    StateEvent::RevealTile
-                    | StateEvent::FolderAdded
-                    | StateEvent::SearchOpened
-                    | StateEvent::FindSimilarRequested
-                    | StateEvent::SearchRestored
-                    | StateEvent::SmartViewRequested
-                    | StateEvent::ConceptRequested => {}
-                },
-            ),
+            cx.subscribe_in(&state, window, |this, _, event: &StateEvent, window, cx| {
+                this.handle_state_event(event, window, cx);
+            }),
             cx.subscribe(&filter, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     let text = input.read(cx).value();
@@ -251,6 +201,67 @@ impl ExplorerPanel {
             content,
             smart_views: smart_views::SmartViewsUi::default(),
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn handle_state_event(
+        &mut self,
+        event: &StateEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            StateEvent::RowsReplaced => {
+                self.scroll_physics.stop_coast();
+                self.reveal_focus(cx);
+                self.sync_priority_focus(cx);
+            }
+            StateEvent::CurrentMoved => {
+                self.scroll_physics.stop_coast();
+                self.reveal_current(cx);
+                self.sync_priority_focus(cx);
+            }
+            StateEvent::TopRow(row) => {
+                self.scroll_physics.stop_coast();
+                // Strict: at the top even when it is already on screen.
+                self.scroll.scroll_to_item_strict(*row, ScrollStrategy::Top);
+            }
+            StateEvent::RowsMoved {
+                top,
+                rows_before,
+                focus_before,
+            } => {
+                self.scroll_physics.stop_coast();
+                self.rows_moved(*top, *rows_before, *focus_before, cx);
+            }
+            StateEvent::FilterSynced => {
+                let query = self.state.read(cx).query().to_owned();
+                self.filter.update(cx, |input, cx| {
+                    if input.value().as_ref() != query {
+                        input.set_value(query, window, cx);
+                    }
+                });
+            }
+            StateEvent::InlineRenamePending => {
+                if let Some(path) = self
+                    .state
+                    .update(cx, |state, _| state.take_pending_inline_rename())
+                    && !AppView::editing_text_or_dialog(window, cx)
+                    && !self.begin_inline_rename(path.clone(), window, cx)
+                {
+                    self.state.update(cx, |_, cx| {
+                        AppState::request_file_op(FileOpRequest::Rename(path), cx);
+                    });
+                }
+            }
+            // The gallery's, search's, and the window's own.
+            StateEvent::RevealTile
+            | StateEvent::FolderAdded
+            | StateEvent::SearchOpened
+            | StateEvent::FindSimilarRequested
+            | StateEvent::SearchRestored
+            | StateEvent::SmartViewRequested
+            | StateEvent::ConceptRequested => {}
         }
     }
 

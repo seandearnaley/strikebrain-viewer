@@ -11,8 +11,8 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use super::{Saved, SavedConcept, SavedSeed, SavedSmartView, SavedView, SavedWindow};
 use crate::search::{
-    ComputeMode, FolderIndexPolicy, MediaIndexing, ModelProfile, SearchMode, SeedPolarity,
-    Sensitivity, VisionDetail,
+    ComputeMode, FolderIndexPolicy, IndexingResources, MediaIndexing, ModelProfile, SearchMode,
+    SeedPolarity, Sensitivity, VisionDetail,
 };
 use crate::state::{StageView, WelcomeTips};
 use crate::theme::Appearance;
@@ -93,6 +93,8 @@ struct StateFile {
     model_profile: Option<ModelProfile>,
     #[serde(deserialize_with = "enum_or_default")]
     compute_mode: ComputeMode,
+    #[serde(deserialize_with = "enum_or_default")]
+    indexing_resources: IndexingResources,
     #[serde(deserialize_with = "enum_or_default")]
     media_indexing: MediaIndexing,
     #[serde(deserialize_with = "enum_or_default")]
@@ -307,6 +309,7 @@ pub(super) fn encode(saved: &Saved) -> io::Result<Vec<u8>> {
         },
         model_profile: saved.model_profile,
         compute_mode: saved.compute_mode,
+        indexing_resources: saved.indexing_resources,
         media_indexing: saved.media_indexing,
         vision_detail: saved.vision_detail,
         last_update_check: saved.last_update_check,
@@ -480,6 +483,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Saved> {
         indexing_paused: matches!(file.content_indexing, IndexingMode::OnDemand),
         model_profile: file.model_profile,
         compute_mode: file.compute_mode,
+        indexing_resources: file.indexing_resources,
         media_indexing: file.media_indexing,
         vision_detail: file.vision_detail,
         last_update_check: file.last_update_check,

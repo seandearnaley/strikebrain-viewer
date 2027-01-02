@@ -254,6 +254,7 @@ impl Content {
         let search_settings = SearchSettings {
             profile,
             compute: session.compute_mode,
+            resources: session.indexing_resources,
             media_enabled: session.media_indexing.is_enabled(),
             vision_detail: session.vision_detail,
         };
@@ -307,6 +308,10 @@ impl Content {
             total: kind.total(),
             status: Some("Connecting…".into()),
         });
+    }
+
+    pub(super) fn set_in_background(&self, in_background: bool) {
+        self.library.set_in_background(in_background);
     }
 
     pub(super) fn is_downloading(&self) -> bool {

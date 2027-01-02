@@ -19,8 +19,8 @@ use image::RgbImage;
 
 use super::backend::{self, ComputeDevice, SearchBackend};
 use super::pack::{self, SearchSettings};
+use super::throttle::ResourceBudget;
 
-pub(super) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const UNLOAD_QUIT_DEADLINE: Duration = Duration::from_secs(2);
 const UNLOAD_STORE_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -663,10 +663,10 @@ fn registry_key(store: &Path) -> PathBuf {
 pub(super) fn for_store(store: &Path, settings: SearchSettings) -> Arc<Actor<LiveBackend>> {
     let key = (registry_key(store), settings);
     let mut map = ACTORS.lock().unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(
-        map.entry(key.clone())
-            .or_insert_with(|| Arc::new(Actor::new(key.0, key.1, DEFAULT_IDLE_TIMEOUT))),
-    )
+    Arc::clone(map.entry(key.clone()).or_insert_with(|| {
+        let idle = ResourceBudget::for_settings(key.1).idle_timeout;
+        Arc::new(Actor::new(key.0, key.1, idle))
+    }))
 }
 
 fn actors_of(store: &Path, spared: Option<SearchSettings>) -> Vec<Arc<Actor<LiveBackend>>> {

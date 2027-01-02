@@ -13,6 +13,7 @@ use gpui_kit::{AppContext as _, Context};
 
 use super::{DoneGuard, ExplorerPanel, IndexEvent, WorkerBarrier, WorkerDone, storage::Remove};
 use crate::explorer_panel::grouped;
+use crate::search::throttle::SystemPressure;
 use crate::search::{
     BatchTiming, FolderIndexPolicy, IndexPhase, KindCounts, MediaKind, PriorityFocus, Results,
     cached_counts_by_kind, estimate_source_counts, library::Progress,
@@ -291,6 +292,7 @@ struct Source {
     dismissed: bool,
     queue: QueueState,
     phase: Option<IndexPhase>,
+    pressure: SystemPressure,
     /// The device the last phase that named one runs on. Reading between
     /// two batches names none.
     gpu: bool,
@@ -312,6 +314,7 @@ impl Source {
             dismissed: false,
             queue: QueueState::Pending,
             phase: None,
+            pressure: SystemPressure::Normal,
             gpu: true,
             run_started: None,
             recent_completions: RateWindow::default(),
@@ -332,6 +335,7 @@ impl Source {
     /// Waits for its turn again, with nothing said about the last one.
     fn requeue(&mut self) {
         self.queue = QueueState::Pending;
+        self.pressure = SystemPressure::Normal;
         self.error = None;
         self.dismissed = false;
         self.invalidate_estimate();
@@ -395,7 +399,7 @@ impl Source {
     }
 
     fn phase_summary(&self) -> String {
-        match self.phase.as_ref() {
+        let base = match self.phase.as_ref() {
             None => "Preparing index".into(),
             Some(IndexPhase::Scanning { .. }) => "Scanning files".into(),
             Some(IndexPhase::Checking) => "Checking cached files".into(),
@@ -407,6 +411,20 @@ impl Source {
                 format!("Indexing {} · {}", kind.plural(), device(*gpu))
             }
             Some(IndexPhase::Finalizing) => "Finalizing index".into(),
+        };
+        if let Some(note) = self.pressure.label()
+            && matches!(
+                self.phase,
+                Some(
+                    IndexPhase::LoadingModel { .. }
+                        | IndexPhase::Reading { .. }
+                        | IndexPhase::Embedding { .. }
+                )
+            )
+        {
+            format!("{base} · {note}")
+        } else {
+            base
         }
     }
 
@@ -478,7 +496,10 @@ impl Source {
             return Some(parts.join(" · "));
         }
 
-        let mut parts: Vec<String> = Vec::with_capacity(3);
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if let Some(note) = self.pressure.label() {
+            parts.push(note.to_owned());
+        }
         if let Some(rate) = overview.live_rate {
             parts.push(format_rate(rate));
             if let Some(el) = elapsed {
@@ -661,6 +682,7 @@ pub(super) struct Library {
     active: Option<Active>,
     session: Option<IndexSession>,
     priority_focus: PriorityFocus,
+    in_background: Arc<AtomicBool>,
     pub(super) paused: bool,
     removing: bool,
     reloading: usize,
@@ -690,6 +712,7 @@ impl Library {
             active: None,
             session: None,
             priority_focus: PriorityFocus::default(),
+            in_background: Arc::new(AtomicBool::new(false)),
         }
     }
     pub(super) fn policy(&self, root: &Path) -> FolderIndexPolicy {
@@ -751,6 +774,9 @@ impl Library {
         if let Some(active_job) = &self.active {
             active_job.listening.store(active, Ordering::Relaxed);
         }
+    }
+    pub(super) fn set_in_background(&self, in_background: bool) {
+        self.in_background.store(in_background, Ordering::Relaxed);
     }
     fn stop(&self) {
         if let Some(active) = &self.active {
@@ -1440,6 +1466,7 @@ impl ExplorerPanel {
         let source = &mut library.sources[i];
         source.queue = QueueState::Current;
         source.phase = None;
+        source.pressure = SystemPressure::Normal;
         source.run_started = Some(now);
         source.recent_completions = RateWindow::default();
         source.recent_timings.clear();
@@ -1451,6 +1478,7 @@ impl ExplorerPanel {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_listening = Arc::clone(&listening);
         let worker_stop = Arc::clone(&stop);
+        let worker_background = Arc::clone(&library.in_background);
         let done = Arc::new(WorkerDone::default());
         let worker_done = DoneGuard(Arc::clone(&done));
         let priority = library.priority_focus.clone();
@@ -1468,6 +1496,7 @@ impl ExplorerPanel {
                     &owner,
                     &worker_stop,
                     &worker_listening,
+                    Some(&worker_background),
                     Some(&priority),
                     |progress| {
                         let _alive = tx.unbounded_send(Ok(Some(progress)));
@@ -1585,6 +1614,7 @@ impl ExplorerPanel {
         }
         if let Some(source) = self.content.library.source(root) {
             source.enter_phase(update.phase);
+            source.pressure = update.pressure;
             if update.encoded_delta > 0 {
                 source.record_completions(now, update.encoded_delta);
             }
@@ -1623,6 +1653,7 @@ impl ExplorerPanel {
                 }
             }
             source.phase = None;
+            source.pressure = SystemPressure::Normal;
             source.run_started = None;
             source.recent_completions = RateWindow::default();
             source.recent_timings.clear();
@@ -1697,6 +1728,7 @@ impl ExplorerPanel {
                 source.queue = QueueState::Pending;
             }
             source.phase = None;
+            source.pressure = SystemPressure::Normal;
             source.run_started = None;
             source.recent_completions = RateWindow::default();
             source.recent_timings.clear();
@@ -2453,5 +2485,71 @@ mod tests {
         });
         let cached_scan = library.overview(t_scan, true).unwrap();
         assert!(cached_scan.overall_percent.unwrap() <= 99.0);
+    }
+
+    #[test]
+    fn phase_summary_and_telemetry_surface_system_pressure_honestly() {
+        let t0 = Instant::now();
+        let mut src = active_audio_source(Path::new("/tmp/Samples"), t0, 10, 20);
+        src.record_completions(t0, 5);
+        src.record_completions(t0 + Duration::from_secs(2), 5);
+        assert_eq!(src.phase_summary(), "Indexing audio · GPU");
+        assert_eq!(
+            src.telemetry_line(t0 + Duration::from_secs(2)).as_deref(),
+            Some("5.0/s · 2s elapsed · ~2s left")
+        );
+
+        src.pressure = SystemPressure::LowMemory;
+        assert_eq!(src.phase_summary(), "Indexing audio · GPU · Low memory");
+        assert_eq!(
+            src.telemetry_line(t0 + Duration::from_secs(2)).as_deref(),
+            Some("Low memory · 5.0/s · 2s elapsed · ~2s left")
+        );
+
+        src.pressure = SystemPressure::Thermal;
+        src.enter_phase(IndexPhase::Finalizing);
+        assert_eq!(src.phase_summary(), "Finalizing index");
+
+        src.requeue();
+        assert_eq!(src.pressure, SystemPressure::Normal);
+    }
+
+    #[gpui_kit::test]
+    fn monitor_resources_switcher_updates_setting_and_stops_active_pass(cx: &mut TestAppContext) {
+        let app = Opened::new(cx);
+        app.panel.update(cx, |panel, _| {
+            let library = &mut panel.content.library;
+            let root = library.sources[0].root.clone();
+            library.active = Some(pass(&root));
+        });
+        cx.update_window(app.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("indexing-monitor-trigger", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(app.handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("monitor-resources-low").visible());
+            assert!(window.find("monitor-resources-balanced").visible());
+            assert!(window.find("monitor-resources-max").visible());
+            window.click("monitor-resources-low", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.panel.read_with(cx, |panel, _| {
+            assert_eq!(
+                panel.search_settings().resources,
+                crate::search::IndexingResources::Low
+            );
+            assert!(
+                panel
+                    .content
+                    .library
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.stop.load(Ordering::Relaxed))
+            );
+        });
     }
 }

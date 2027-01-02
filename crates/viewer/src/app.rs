@@ -90,6 +90,7 @@ pub struct Session {
     pub model_profile: Option<crate::ModelProfile>,
     /// Preferred compute mode for local embeddings (`Auto` GPU or `Cpu`).
     pub compute_mode: crate::ComputeMode,
+    pub indexing_resources: crate::IndexingResources,
     /// Whether multimodal media indexing (images, audio, video) is enabled.
     pub media_indexing: crate::MediaIndexing,
     /// Vision soft-token budget for still images.
@@ -677,12 +678,15 @@ impl AppView {
         }
         let exec_app = cx.weak_entity();
         let state = self.state.clone();
-        let has_media = self.stage.read(cx).has_active_media();
-        crate::commands::palette::open(
-            state,
-            has_media,
+        let launch = crate::commands::palette::PaletteLaunch {
             mode,
             initial_query,
+            has_media: self.stage.read(cx).has_active_media(),
+            indexing_resources: self.explorer.read(cx).search_settings().resources,
+        };
+        crate::commands::palette::open(
+            state,
+            launch,
             move |cmd_id, params, window, cx| {
                 let _alive = exec_app.update(cx, |app, cx| {
                     app.execute_palette_command(cmd_id, params, window, cx);
@@ -1051,6 +1055,7 @@ impl AppView {
             indexing_paused: self.explorer.read(cx).indexing_paused(),
             model_profile: self.explorer.read(cx).configured_model_profile(),
             compute_mode: self.explorer.read(cx).search_settings().compute,
+            indexing_resources: self.explorer.read(cx).search_settings().resources,
             media_indexing: crate::MediaIndexing::from_bool(
                 self.explorer.read(cx).search_settings().media_enabled,
             ),

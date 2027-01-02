@@ -57,6 +57,7 @@ fn every_later_save_keeps_what_another_copy_added() {
     b.saved.concepts.push(trained("warm"));
     b.saved.view.folders.push(saved_folder(at("/from-b")));
     b.saved.appearance = crate::Appearance::Dark;
+    b.saved.indexing_resources = crate::IndexingResources::Low;
     b.save();
     for query in ["one", "two", "three"] {
         a.saved.view.query = query.into();
@@ -67,6 +68,11 @@ fn every_later_save_keeps_what_another_copy_added() {
         assert_eq!(file.concepts, b.saved.concepts, "{query}");
         assert_eq!(file.view.folders, b.saved.view.folders, "{query}");
         assert_eq!(file.appearance, crate::Appearance::Dark, "{query}");
+        assert_eq!(
+            file.indexing_resources,
+            crate::IndexingResources::Low,
+            "{query}"
+        );
     }
 }
 

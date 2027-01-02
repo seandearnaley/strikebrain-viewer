@@ -44,8 +44,9 @@ pub use persist::{
 };
 pub use quick::{OpenFullCallback, QuickView, quick_window_size};
 pub use search::{
-    CLI_SEARCH_SUBCOMMAND, ComputeMode, FolderIndexPolicy, MediaIndexing, ModelProfile, SearchMode,
-    SearchSettings, SeedPolarity, Sensitivity, VisionDetail, run_cli_search,
+    CLI_SEARCH_SUBCOMMAND, ComputeMode, FolderIndexPolicy, IndexingResources, MediaIndexing,
+    ModelProfile, SearchMode, SearchSettings, SeedPolarity, Sensitivity, VisionDetail,
+    run_cli_search,
 };
 pub use stage::ocr::{ImageOcr, ImageText, NormRect, OcrLine, OcrWord};
 pub use stage::{GalleryProbe, StageProbe};

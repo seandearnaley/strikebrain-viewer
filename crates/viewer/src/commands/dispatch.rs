@@ -15,12 +15,13 @@ use super::palette::PaletteMode;
 use super::params::{
     AppearanceArg, AppearanceParam, CompareFoldersParam, CompassAxesParam, ConflictPolicyArg,
     FilterKindParam, FilterQueryParam, FindSimilarParam, FindTextParam, FocusPaneParam,
-    FolderLayoutArg, FolderLayoutParam, FolderPolicyParam, IdOrNameParam, KindArg, NewFolderParam,
-    OpenPaletteParam, OptionalPathParam, PaletteModeArg, PathParam, PathsParam,
-    RebindShortcutParam, RelatedParam, RenameParam, ResetShortcutParam, SaveSmartViewParam,
-    SearchModeArg, SearchQueryParam, SeekParam, SelectionPathsParam, SensitivityArg,
-    SortDirectionArg, SortKeyArg, SortParam, StorageChartParam, StorageTabArg, StorageTabParam,
-    SubfolderPolicyParam, TileCropArg, TileCropParam, TileSizeParam, TransferParam, UndoParam,
+    FolderLayoutArg, FolderLayoutParam, FolderPolicyParam, IdOrNameParam, IndexingResourcesArg,
+    IndexingResourcesParam, KindArg, NewFolderParam, OpenPaletteParam, OptionalPathParam,
+    PaletteModeArg, PathParam, PathsParam, RebindShortcutParam, RelatedParam, RenameParam,
+    ResetShortcutParam, SaveSmartViewParam, SearchModeArg, SearchQueryParam, SeekParam,
+    SelectionPathsParam, SensitivityArg, SortDirectionArg, SortKeyArg, SortParam,
+    StorageChartParam, StorageTabArg, StorageTabParam, SubfolderPolicyParam, TileCropArg,
+    TileCropParam, TileSizeParam, TransferParam, UndoParam,
 };
 use super::registry::{CommandRegistry, CommandSpec, SafetyTier};
 use crate::app::AppView;
@@ -317,6 +318,7 @@ pub(crate) fn snapshot_live_saved(app: &AppView, cx: &App) -> Saved {
     let mut saved = Saved {
         model_profile: Some(settings.profile),
         compute_mode: settings.compute,
+        indexing_resources: settings.resources,
         media_indexing: if settings.media_enabled {
             search::MediaIndexing::Enabled
         } else {
@@ -491,6 +493,7 @@ pub(crate) fn state_snapshot(app: &AppView, cx: &App, sections: Option<&[String]
                 "model_installed": panel.has_installed_model(),
                 "profile": settings.profile.id(),
                 "compute_mode": format!("{:?}", settings.compute).to_ascii_lowercase(),
+                "indexing_resources": settings.resources.id(),
                 "media_enabled": settings.media_enabled,
                 "indexing_paused": panel.indexing_paused(),
                 "folder_policies": panel.folder_index_policies(),
@@ -2152,6 +2155,22 @@ pub(crate) fn execute(
                 json!({ "automatic_indexing": automatic })
             }
         }
+        "index.set_resources" => {
+            let arg: IndexingResourcesParam = parse_params(params)?;
+            let resources = match arg.resources {
+                IndexingResourcesArg::Low => search::IndexingResources::Low,
+                IndexingResourcesArg::Balanced => search::IndexingResources::Balanced,
+                IndexingResourcesArg::Max => search::IndexingResources::Max,
+            };
+            if dry_run {
+                json!({ "would_set_indexing_resources": resources.id() })
+            } else {
+                app.explorer_entity().update(cx, |panel, cx| {
+                    panel.select_indexing_resources(resources, cx);
+                });
+                json!({ "indexing_resources": resources.id() })
+            }
+        }
         "index.reindex_folder" => {
             let arg: PathParam = parse_params(params)?;
             let target = if enforce_workspace_bounds {
@@ -2424,6 +2443,70 @@ mod tests {
             json!({ "path": root }),
         )
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn set_indexing_resources_supports_dry_run_and_updates_status(cx: &mut TestAppContext) {
+        let indexed = Indexed::new(&[("alpha.txt", along(0, 1, 1.0))]);
+        let (handle, view) = indexed.open(cx, FolderLayout::Gallery);
+
+        let before = run(cx, handle, &view, "index.get_status", json!({})).unwrap();
+        assert_eq!(before["indexes"]["indexing_resources"], "balanced");
+
+        let dry_caller = CommandCaller::Mcp {
+            max_tier: SafetyTier::UiNavigation,
+            dry_run: true,
+        };
+        let dry = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    execute(
+                        app,
+                        "index.set_resources",
+                        json!({ "resources": "low" }),
+                        dry_caller,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.result["would_set_indexing_resources"], "low");
+        let after_dry = run(cx, handle, &view, "index.get_status", json!({})).unwrap();
+        assert_eq!(after_dry["indexes"]["indexing_resources"], "balanced");
+
+        let set_low = run(
+            cx,
+            handle,
+            &view,
+            "index.set_resources",
+            json!({ "resources": "low" }),
+        )
+        .unwrap();
+        assert_eq!(set_low["indexing_resources"], "low");
+        let status_low = run(cx, handle, &view, "index.get_status", json!({})).unwrap();
+        assert_eq!(status_low["indexes"]["indexing_resources"], "low");
+
+        let set_max = run(
+            cx,
+            handle,
+            &view,
+            "index.set_resources",
+            json!({ "resources": "max" }),
+        )
+        .unwrap();
+        assert_eq!(set_max["indexing_resources"], "max");
+
+        let invalid = run(
+            cx,
+            handle,
+            &view,
+            "index.set_resources",
+            json!({ "resources": "turbo" }),
+        );
+        assert!(matches!(invalid, Err(CommandError::InvalidParams(_))));
     }
 
     #[gpui_kit::test]

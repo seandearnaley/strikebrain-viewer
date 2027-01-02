@@ -19,7 +19,7 @@ use super::hybrid::{
 };
 use super::index::{self, ScopeIndexInventory};
 use super::issues::is_bundle_dir_name;
-use super::pack::{ComputeMode, ModelProfile, SearchSettings, VisionDetail};
+use super::pack::{ComputeMode, IndexingResources, ModelProfile, SearchSettings, VisionDetail};
 use super::policy::FolderIndexPolicy;
 use super::results::{Hit, MatchProvenance, MediaKind, SearchMode, Sensitivity};
 use super::slab::VectorSlab;
@@ -150,6 +150,7 @@ struct SearchRuntime<'a> {
     store: Option<&'a Path>,
     profile: ModelProfile,
     compute: ComputeMode,
+    resources: IndexingResources,
     vision_detail: VisionDetail,
     show_ignored: bool,
     check_policy: index::CheckPolicy,
@@ -348,6 +349,7 @@ impl<'a> SearchRuntime<'a> {
     ) -> Self {
         let profile = super::resolve_profile(store, saved.and_then(|s| s.model_profile));
         let compute = saved.map_or(ComputeMode::Auto, |s| s.compute_mode);
+        let resources = saved.map_or(IndexingResources::default(), |s| s.indexing_resources);
         let vision_detail = saved.map_or(VisionDetail::default(), |s| s.vision_detail);
         let media_enabled = saved.is_none_or(|s| s.media_indexing.is_enabled());
         let media_vectors_enabled =
@@ -356,6 +358,7 @@ impl<'a> SearchRuntime<'a> {
             SearchSettings {
                 profile,
                 compute,
+                resources,
                 media_enabled,
                 vision_detail,
             },
@@ -365,6 +368,7 @@ impl<'a> SearchRuntime<'a> {
             store,
             profile,
             compute,
+            resources,
             vision_detail,
             show_ignored: saved.is_some_and(|s| s.view.show_ignored),
             check_policy,
@@ -1001,6 +1005,7 @@ where
     let settings = SearchSettings {
         profile: runtime.profile,
         compute: runtime.compute,
+        resources: runtime.resources,
         media_enabled: false,
         vision_detail: runtime.vision_detail,
     };

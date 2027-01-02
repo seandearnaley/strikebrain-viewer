@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::io::{self, Cursor, Read as _, Seek as _};
-use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,8 +24,9 @@ use super::actor::{Actor, LiveBackend, ModelLoadError};
 pub(super) use super::backend::WIDTH;
 use super::backend::llama::{downscale_size_for_budget, estimate_text_tokens, resize_rgb_pixels};
 use super::index::PreparedFile;
-use super::pack::{ComputeMode, SearchSettings};
+use super::pack::{IndexingResources, SearchSettings};
 use super::results::{MediaKind, SegmentSpan};
+use super::throttle::ResourceBudget;
 use crate::audio::decode::AudioMetadata;
 use crate::audio::resample::{AudioWindow, decode_mono_16k_from_file, window_pcm_16k};
 use crate::stage::color::SrgbConverter;
@@ -69,11 +69,8 @@ const STRUCTURED_DUMP_MIN_BYTES: usize = 24 * 1024;
 /// large dense structured dump.
 pub(super) const STRUCTURED_MAX_PASSAGES: usize = 12;
 
-const fn flush_batch_max_tokens(settings: SearchSettings) -> usize {
-    match settings.compute {
-        ComputeMode::Auto => 12_288,
-        ComputeMode::Cpu => 4_096,
-    }
+fn flush_batch_max_tokens(settings: SearchSettings) -> usize {
+    ResourceBudget::for_settings(settings).flush_batch_max_tokens
 }
 
 const MAX_DECODE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
@@ -87,28 +84,20 @@ const MAX_SEED_VIDEO_FRAMES: usize = 6;
 const MAX_SEED_AUDIO_WINDOWS: usize = 6;
 const MAX_SEED_TEXT_PASSAGES: usize = 8;
 
-pub(super) const fn passage_batch_size(settings: SearchSettings) -> usize {
-    match settings.compute {
-        ComputeMode::Auto => 32,
-        ComputeMode::Cpu => 8,
-    }
+pub(super) fn passage_batch_size(settings: SearchSettings) -> usize {
+    ResourceBudget::for_settings(settings).passage_batch_size
 }
 
-pub(super) const fn media_batch_size(settings: SearchSettings) -> usize {
-    match settings.compute {
-        ComputeMode::Auto => 8,
-        ComputeMode::Cpu => 4,
-    }
+pub(super) fn media_batch_size(settings: SearchSettings) -> usize {
+    ResourceBudget::for_settings(settings).actor_media_batch_size
 }
 
 fn is_fatal_batch_error(error: &anyhow::Error, cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::Relaxed) || error.downcast_ref::<ModelLoadError>().is_some()
 }
 
-fn decode_worker_count(item_count: usize) -> usize {
-    let cores = std::thread::available_parallelism().map_or(2, NonZeroUsize::get);
-    let workers = cores.saturating_sub(2).clamp(1, 6);
-    item_count.min(workers)
+fn decode_worker_count(item_count: usize, resources: IndexingResources) -> usize {
+    item_count.min(ResourceBudget::for_host(resources, true).decode_workers)
 }
 
 /// Wall-clock stage breakdown for one encoded batch.
@@ -816,6 +805,7 @@ pub(super) struct DecodedTextBatch {
 
 pub(super) fn decode_text_files_batch(
     inputs: &[BatchInput<'_>],
+    resources: IndexingResources,
     cancel: &Arc<AtomicBool>,
     mut on_reading: impl FnMut(&str),
 ) -> Result<(DecodedTextBatch, u64)> {
@@ -828,6 +818,7 @@ pub(super) fn decode_text_files_batch(
     let io_started = Instant::now();
     let read_results: Vec<Option<Result<ReadText>>> = parallel_map_streaming(
         inputs,
+        resources,
         cancel,
         batch_input_name,
         |name| on_reading(name),
@@ -948,9 +939,10 @@ pub(super) fn encode_text_files_batch(
     cancel: &Arc<AtomicBool>,
     mut on_stage: impl FnMut(BatchStage<'_>),
 ) -> Result<(Vec<Result<BatchEncoded>>, StageTiming)> {
-    let (decoded, io_ms) = decode_text_files_batch(inputs, cancel, |name| {
-        on_stage(BatchStage::Reading(name));
-    })?;
+    let (decoded, io_ms) =
+        decode_text_files_batch(inputs, actor.settings().resources, cancel, |name| {
+            on_stage(BatchStage::Reading(name));
+        })?;
     let (encoded, infer_ms) = embed_decoded_text_batch(actor, decoded, cancel, on_stage)?;
     Ok((encoded, StageTiming { io_ms, infer_ms }))
 }
@@ -1037,6 +1029,7 @@ pub(super) struct DecodedImageBatch {
 pub(super) fn decode_image_files_batch(
     inputs: &[BatchInput<'_>],
     max_soft_tokens: usize,
+    resources: IndexingResources,
     cancel: &Arc<AtomicBool>,
     mut on_reading: impl FnMut(&str),
 ) -> Result<(DecodedImageBatch, u64)> {
@@ -1050,6 +1043,7 @@ pub(super) fn decode_image_files_batch(
     let io_started = Instant::now();
     let decoded_results: Vec<Option<Result<DecodedImg>>> = parallel_map_streaming(
         inputs,
+        resources,
         cancel,
         batch_input_name,
         |name| on_reading(name),
@@ -1195,9 +1189,15 @@ pub(super) fn encode_image_files_batch(
     cancel: &Arc<AtomicBool>,
     mut on_stage: impl FnMut(BatchStage<'_>),
 ) -> Result<(Vec<Result<BatchEncoded>>, StageTiming)> {
-    let (decoded, io_ms) = decode_image_files_batch(inputs, max_soft_tokens, cancel, |name| {
-        on_stage(BatchStage::Reading(name));
-    })?;
+    let (decoded, io_ms) = decode_image_files_batch(
+        inputs,
+        max_soft_tokens,
+        actor.settings().resources,
+        cancel,
+        |name| {
+            on_stage(BatchStage::Reading(name));
+        },
+    )?;
     let (results, infer_ms) =
         embed_decoded_image_batch(actor, decoded, max_soft_tokens, cancel, on_stage)?;
     Ok((results, StageTiming { io_ms, infer_ms }))
@@ -1307,12 +1307,14 @@ pub(super) struct DecodedAudioBatch {
 
 pub(super) fn decode_audio_files_batch(
     inputs: &[BatchInput<'_>],
+    resources: IndexingResources,
     cancel: &Arc<AtomicBool>,
     mut on_reading: impl FnMut(&str),
 ) -> Result<(DecodedAudioBatch, u64)> {
     let io_started = Instant::now();
     let decoded_results: Vec<Option<Result<DecodedAudioFile>>> = parallel_map_streaming(
         inputs,
+        resources,
         cancel,
         batch_input_name,
         |name| on_reading(name),
@@ -1432,9 +1434,10 @@ pub(super) fn encode_audio_files_batch(
     cancel: &Arc<AtomicBool>,
     mut on_stage: impl FnMut(BatchStage<'_>),
 ) -> Result<(Vec<Result<BatchEncoded>>, StageTiming)> {
-    let (decoded, io_ms) = decode_audio_files_batch(inputs, cancel, |name| {
-        on_stage(BatchStage::Reading(name));
-    })?;
+    let (decoded, io_ms) =
+        decode_audio_files_batch(inputs, actor.settings().resources, cancel, |name| {
+            on_stage(BatchStage::Reading(name));
+        })?;
     let (encoded, infer_ms) = embed_decoded_audio_batch(actor, decoded, cancel, on_stage)?;
     Ok((encoded, StageTiming { io_ms, infer_ms }))
 }
@@ -1452,6 +1455,7 @@ fn batch_input_name(input: &BatchInput<'_>) -> String {
 /// items' order, one for each: `None` for those `cancel` left out.
 fn parallel_map_streaming<T, R, F, L, P>(
     items: &[T],
+    resources: IndexingResources,
     cancel: &AtomicBool,
     label_of: L,
     mut on_item: P,
@@ -1464,13 +1468,11 @@ where
     L: Fn(&T) -> String + Sync,
     P: FnMut(&str),
 {
-    // Results go by position: a decoder that panics on a damaged file fails
-    // that file, and shifts nobody else's.
     let work = |item: &T| {
         catch_unwind(AssertUnwindSafe(|| work(item)))
             .unwrap_or_else(|_| Err(Undecodable::because("The decoder failed on this file")))
     };
-    let workers = decode_worker_count(items.len());
+    let workers = decode_worker_count(items.len(), resources);
     if workers <= 1 || items.len() <= 1 {
         let mut results = Vec::with_capacity(items.len());
         for item in items {
@@ -1777,15 +1779,21 @@ pub(super) fn decode_video_for_index(
     abs_path: &Path,
     relative_path: &Path,
     media_vectors_enabled: bool,
+    resources: IndexingResources,
     cancel: &AtomicBool,
 ) -> Result<(DecodedVideoFile, u64)> {
     ensure!(!cancel.load(Ordering::Relaxed), "Paused");
     let io_started = Instant::now();
     let (mut file, opened) = open_regular(abs_path)?.context("File is no longer readable")?;
     fail_if_unreadable(&mut file).context("Read video file")?;
-    let (meta, frames) =
-        crate::video::extract_index_frames(abs_path, MAX_VIDEO_INDEX_FRAMES, cancel)
-            .map_err(|err| classify_video_decode_error(err, cancel))?;
+    let max_threads = ResourceBudget::for_host(resources, true).ffmpeg_threads;
+    let (meta, frames) = crate::video::extract_index_frames_with_threads(
+        abs_path,
+        MAX_VIDEO_INDEX_FRAMES,
+        max_threads,
+        cancel,
+    )
+    .map_err(|err| classify_video_decode_error(err, cancel))?;
     ensure!(
         !frames.is_empty(),
         Undecodable::because("No decodable frames in video")
@@ -1895,9 +1903,14 @@ fn encode_video_file(
     let (mut file, cache) = source.into_parts();
     fail_if_unreadable(&mut file).context("Read video file")?;
     let opened = file.metadata()?;
-    let (meta, frames) =
-        crate::video::extract_index_frames(target.abs_path, MAX_VIDEO_INDEX_FRAMES, cancel)
-            .map_err(|err| classify_video_decode_error(err, cancel))?;
+    let max_threads = ResourceBudget::for_host(target.settings.resources, true).ffmpeg_threads;
+    let (meta, frames) = crate::video::extract_index_frames_with_threads(
+        target.abs_path,
+        MAX_VIDEO_INDEX_FRAMES,
+        max_threads,
+        cancel,
+    )
+    .map_err(|err| classify_video_decode_error(err, cancel))?;
     ensure!(
         !frames.is_empty(),
         Undecodable::because("No decodable frames in video")
@@ -2176,6 +2189,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let results = parallel_map_streaming(
             &files,
+            IndexingResources::Max,
             &cancel,
             ToString::to_string,
             |_| {},
@@ -2432,18 +2446,37 @@ mod tests {
     }
 
     #[test]
-    fn text_flush_token_budget_saturates_gpu_slots_and_caps_cpu() {
-        let gpu = SearchSettings {
+    fn text_flush_token_budget_scales_with_compute_and_resource_tier() {
+        use super::super::pack::ComputeMode;
+
+        let gpu_max = SearchSettings {
             compute: ComputeMode::Auto,
+            resources: IndexingResources::Max,
             ..SearchSettings::default()
         };
-        let cpu = SearchSettings {
+        let gpu_bal = SearchSettings {
+            compute: ComputeMode::Auto,
+            resources: IndexingResources::Balanced,
+            ..SearchSettings::default()
+        };
+        let gpu_low = SearchSettings {
+            compute: ComputeMode::Auto,
+            resources: IndexingResources::Low,
+            ..SearchSettings::default()
+        };
+        let cpu_max = SearchSettings {
             compute: ComputeMode::Cpu,
+            resources: IndexingResources::Max,
             ..SearchSettings::default()
         };
-        assert_eq!(flush_batch_max_tokens(gpu), 12_288);
-        assert_eq!(passage_batch_size(gpu), 32);
-        assert_eq!(flush_batch_max_tokens(cpu), 4_096);
-        assert_eq!(passage_batch_size(cpu), 8);
+        assert_eq!(flush_batch_max_tokens(gpu_max), 12_288);
+        assert_eq!(passage_batch_size(gpu_max), 32);
+        assert_eq!(flush_batch_max_tokens(gpu_bal), 6_144);
+        assert_eq!(passage_batch_size(gpu_bal), 16);
+        assert_eq!(flush_batch_max_tokens(gpu_low), 2_048);
+        assert_eq!(passage_batch_size(gpu_low), 4);
+        assert_eq!(flush_batch_max_tokens(cpu_max), 4_096);
+        assert_eq!(passage_batch_size(cpu_max), 8);
+        assert_eq!(decode_worker_count(8, IndexingResources::Low), 1);
     }
 }

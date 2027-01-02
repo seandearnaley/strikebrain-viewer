@@ -953,7 +953,7 @@ Code: `crates/viewer/src/search.rs` and `search/`. Its passes are scheduled by `
 
 ### Encoder actor
 
-Where: `search/actor.rs`: `WorkerLifecycle`, `QueueState`, `unload_and_wait_timeout`, `worker_loop`. One for each store and setting.
+Where: `search/actor.rs`: `WorkerLifecycle`, `QueueState`, `unload_and_wait_timeout`, `worker_loop`. One for each store and setting (`SearchSettings`, including `IndexingResources`).
 
 | From | Event | To |
 | --- | --- | --- |
@@ -963,7 +963,7 @@ Where: `search/actor.rs`: `WorkerLifecycle`, `QueueState`, `unload_and_wait_time
 | Loading | it fails, or panics | Idle, no model; the request gets `ModelLoadError` |
 | Busy | the request ends | Idle, loaded |
 | Busy | the request panics | Idle, no model |
-| Idle, loaded | 300 s without work | Idle, no model |
+| Idle, loaded | idle timeout elapses without work (60 s `Low`, 180 s `Balanced`, 300 s `Max`) | Idle, no model |
 | any | an unload is asked for | what waits is answered with an error; Idle, no model, once the work in hand ends |
 | unloading, Busy | 200 ms pass | the server is killed, so the work ends |
 
@@ -971,7 +971,7 @@ Invariants: every request that was accepted is answered; a search goes before in
 
 ### llama-server
 
-Where: `search/backend/llama.rs`: `ManagedProcess`, `LiveChildren`, `spawn_server`, `wait_until_ready`, `restart`, `reap_orphaned_servers`, `sweep_killed_searches`.
+Where: `search/backend/llama.rs`: `ManagedProcess`, `LiveChildren`, `spawn_server`, `build_server_command`, `wait_until_ready`, `restart`, `reap_orphaned_servers`, `sweep_killed_searches`; `search/throttle.rs`: `ResourceBudget`.
 
 | From | Event | To |
 | --- | --- | --- |
@@ -982,11 +982,11 @@ Where: `search/backend/llama.rs`: `ManagedProcess`, `LiveChildren`, `spawn_serve
 | Ready | an error with a reason, for one item | Ready; that item fails |
 | any | killed on purpose, or the app quits | None, and not started again |
 
-Invariants: no server outlives a normal quit; one left by a crash, or by a search from a terminal or over MCP that was killed, is ended at the next load (its pid file), and that search's temporary folders go with it; a process is ended, and a folder removed, only when the process that made it is gone; a pause never starts one.
+Invariants: no server outlives a normal quit; one left by a crash, or by a search from a terminal or over MCP that was killed, is ended at the next load (its pid file), and that search's temporary folders go with it; a process is ended, and a folder removed, only when the process that made it is gone; a pause never starts one; `ResourceBudget` scales slots, context/batch size, CPU and HTTP threads, polling (`--poll 0` in `Low`/`Balanced`), multimodal batch tokens, and OS priority (`--prio -1` on Unix, `IDLE_PRIORITY_CLASS` on Windows in `Low`) while keeping `-c = 4096 * slots` and `-b >= 4096` so long passages do not fail context checks.
 
 ### Folder pass
 
-Where: `search/library.rs`: `IndexPhase`, `build`, `encode_and_commit_batch`, `finalize_build`; `schedule_library`, `library_finished`.
+Where: `search/library.rs`: `IndexPhase`, `build`, `encode_and_commit_batch`, `finalize_build`; `search/throttle.rs`: `ResourceBudget`, `SystemMonitor`, `SystemPressure`, `wait_interruptible`; `schedule_library`, `library_finished`.
 
 | From | Event | To |
 | --- | --- | --- |
@@ -1000,7 +1000,7 @@ Where: `search/library.rs`: `IndexPhase`, `build`, `encode_and_commit_batch`, `f
 | Finalizing | | Done; files not seen are removed, except in folders that could not be read (`keys_inside`; INDEX-3) |
 | Failed | Retry, a scan, another setting, a finished download | Pending |
 
-Invariants: a pass that was stopped or failed removes nothing; what was encoded before a stop is kept; one pass runs at a time; downloading the media encoder does not end a pass (`unloading_encoders_after`; INDEX-2). `search/library/prefetch_model.rs` proves over every order that a batch read ahead is encoded or given back.
+Invariants: a pass that was stopped or failed removes nothing; what was encoded before a stop is kept; one pass runs at a time; downloading the media encoder does not end a pass (`unloading_encoders_after`; INDEX-2). Between batches, `pace` samples `SystemMonitor` (RAM, OS power/thermal state, and external CPU load) together with `in_background` (tracked from window activation) and rests via `wait_interruptible` (waking within 25 ms on stop or quit), reporting any active `SystemPressure` on `Progress`. `search/library/prefetch_model.rs` proves over every order that a batch read ahead (for 0, 1, or 2 prefetch slots) is encoded or given back.
 
 ### A file's record
 

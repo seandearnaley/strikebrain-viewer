@@ -12,7 +12,6 @@ use std::convert::Infallible;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,6 +34,7 @@ use crate::search::actor::ModelLoadError;
 use crate::search::diagnostics::Journal;
 use crate::search::index;
 use crate::search::pack::{self, ComputeMode, SearchSettings};
+use crate::search::throttle::ResourceBudget;
 use crate::secret;
 
 /// Bundled `llama.cpp` release tag directory used in dev and cache lookups.
@@ -49,16 +49,7 @@ const PATCH_SIZE: usize = 16;
 const POOL_KERNEL: usize = 3;
 const SIDE_MULT: usize = PATCH_SIZE * POOL_KERNEL;
 
-const GPU_TEXT_BATCH: usize = 8;
-const CPU_TEXT_BATCH: usize = 4;
-const GPU_MEDIA_BATCH: usize = 2;
-const CPU_MEDIA_BATCH: usize = 2;
-const GPU_SLOTS: usize = 4;
-const CPU_SLOTS: usize = 2;
-
-/// Maximum estimated tokens submitted in a single `/v1/embeddings` HTTP call.
-/// Keeps every request under ~0.2–1.2 s so pause/cancel and interactive search
-/// preemption respond immediately and dense numeric/XML/JSONL text never stalls.
+#[cfg(test)]
 const MAX_TEXT_BATCH_TOKENS: usize = 3_072;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -170,15 +161,6 @@ pub(crate) fn resolve_llama_server() -> Result<PathBuf> {
     bail!(
         "Local search runtime ({LLAMA_SERVER_BIN}) was not found. Run `just fetch-llama` or set LLAMA_SERVER_PATH."
     );
-}
-
-fn optimal_cpu_threads() -> usize {
-    let cores = std::thread::available_parallelism().map_or(4, NonZeroUsize::get);
-    if cores >= 10 {
-        (cores - 2).clamp(4, 12)
-    } else {
-        cores.clamp(1, 8)
-    }
 }
 
 fn write_key_file(dir: &Path, key: &str) -> Result<PathBuf> {
@@ -587,6 +569,7 @@ struct ServerSpec {
 }
 
 fn build_server_command(spec: &ServerSpec, port: u16, key_file: &Path) -> Command {
+    let budget = ResourceBudget::for_host(spec.settings.resources, spec.use_gpu);
     let mut cmd = Command::new(&spec.server_bin);
     cmd.arg("-m")
         .arg(&spec.model_path)
@@ -610,30 +593,43 @@ fn build_server_command(spec: &ServerSpec, port: u16, key_file: &Path) -> Comman
             .arg(mmproj)
             .arg("--image-max-tokens")
             .arg(spec.settings.vision_detail.max_tokens().to_string());
+        if let Some(mtmd_tokens) = budget.mtmd_batch_max_tokens {
+            cmd.args(["--mtmd-batch-max-tokens", &mtmd_tokens.to_string()]);
+        }
     }
 
+    let ctx = budget.ctx_size.to_string();
+    let batch = budget.batch_size.to_string();
+    let slots = budget.slots.to_string();
     if spec.use_gpu {
-        // 4 parallel slots x 4096 tokens/slot = 16384 total context unlocks
-        // concurrent Metal/Vulkan batching without sacrificing per-slot context
-        // for long text, 280-token images, or 30s audio windows. Omit `--prio -1`
-        // because background QoS pins macOS Apple Silicon work to E-cores (3x slower).
         cmd.args([
-            "-c", "16384", "-b", "8192", "-ub", "8192", "-np", "4", "-ngl", "99", "-fa", "on",
+            "-c", &ctx, "-b", &batch, "-ub", &batch, "-np", &slots, "-ngl", "99", "-fa", "on",
         ]);
         if spec.mmproj_path.is_some() {
             cmd.arg("--mmproj-offload");
         }
     } else {
-        let threads = optimal_cpu_threads().to_string();
-        // Explicit `-fa off` avoids the slow scalar CPU flash-attention path
-        // and uses Accelerate/BLAS GEMM kernels on CPU.
         cmd.args([
-            "-c", "8192", "-b", "4096", "-ub", "4096", "-np", "2", "-ngl", "0", "-fa", "off", "-t",
-            &threads, "-tb", &threads,
+            "-c", &ctx, "-b", &batch, "-ub", &batch, "-np", &slots, "-ngl", "0", "-fa", "off",
         ]);
         if spec.mmproj_path.is_some() {
             cmd.arg("--no-mmproj-offload");
         }
+    }
+
+    if let Some(threads) = budget.server_threads {
+        let count = threads.to_string();
+        cmd.args(["-t", &count, "-tb", &count]);
+    }
+    if let Some(http_threads) = budget.http_threads {
+        cmd.args(["--threads-http", &http_threads.to_string()]);
+    }
+    if budget.disable_polling {
+        cmd.args(["--poll", "0"]);
+    }
+    #[cfg(unix)]
+    if budget.low_process_priority {
+        cmd.args(["--prio", "-1"]);
     }
 
     #[cfg(target_os = "linux")]
@@ -651,8 +647,14 @@ fn build_server_command(spec: &ServerSpec, port: u16, key_file: &Path) -> Comman
     {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        let priority = if budget.low_process_priority {
+            IDLE_PRIORITY_CLASS
+        } else {
+            BELOW_NORMAL_PRIORITY_CLASS
+        };
+        cmd.creation_flags(CREATE_NO_WINDOW | priority);
     }
 
     cmd.stdin(Stdio::null())
@@ -804,6 +806,9 @@ pub(crate) struct LlamaBackend {
     embeddings_url: String,
     auth_header: String,
     caps: BackendCapabilities,
+    slots: usize,
+    max_request_tokens: usize,
+    prep_workers: usize,
 }
 
 impl LlamaBackend {
@@ -856,6 +861,7 @@ impl LlamaBackend {
         let agent = local_agent();
         let (process, base_url, api_key) = Self::start_or_fall_back(&agent, &mut spec, log)?;
         let using_gpu = spec.use_gpu;
+        let budget = ResourceBudget::for_host(settings.resources, using_gpu);
 
         let caps = BackendCapabilities {
             device: if using_gpu {
@@ -866,21 +872,9 @@ impl LlamaBackend {
             vision_detail: settings.vision_detail,
             vision: media_ready,
             audio: media_ready,
-            text_batch_size: if using_gpu {
-                GPU_TEXT_BATCH
-            } else {
-                CPU_TEXT_BATCH
-            },
-            image_batch_size: if using_gpu {
-                GPU_MEDIA_BATCH
-            } else {
-                CPU_MEDIA_BATCH
-            },
-            audio_batch_size: if using_gpu {
-                GPU_MEDIA_BATCH
-            } else {
-                CPU_MEDIA_BATCH
-            },
+            text_batch_size: budget.text_batch_size,
+            image_batch_size: budget.media_batch_size,
+            audio_batch_size: budget.media_batch_size,
         };
 
         Ok(Self {
@@ -890,6 +884,9 @@ impl LlamaBackend {
             embeddings_url: format!("{base_url}/v1/embeddings"),
             auth_header: format!("Bearer {api_key}"),
             caps,
+            slots: budget.slots,
+            max_request_tokens: budget.max_request_tokens,
+            prep_workers: budget.prep_workers,
         })
     }
 
@@ -923,10 +920,7 @@ impl LlamaBackend {
     }
 
     const fn slots(&self) -> usize {
-        match self.caps.device {
-            ComputeDevice::Gpu => GPU_SLOTS,
-            ComputeDevice::Cpu => CPU_SLOTS,
-        }
+        self.slots
     }
 
     fn child_has_exited(&self) -> bool {
@@ -975,6 +969,11 @@ impl LlamaBackend {
         api_key: &str,
         caps: BackendCapabilities,
     ) -> Self {
+        let budget = ResourceBudget::for_machine(
+            pack::IndexingResources::Max,
+            8,
+            caps.device == ComputeDevice::Gpu,
+        );
         Self {
             process: None,
             restart: None,
@@ -982,6 +981,9 @@ impl LlamaBackend {
             embeddings_url: format!("{base_url}/v1/embeddings"),
             auth_header: format!("Bearer {api_key}"),
             caps,
+            slots: budget.slots,
+            max_request_tokens: budget.max_request_tokens,
+            prep_workers: budget.prep_workers,
         }
     }
 
@@ -1284,7 +1286,7 @@ impl SearchBackend for LlamaBackend {
         }
         let max_items = self.caps.text_batch_size.max(1);
         let subbatches =
-            partition_text_subbatches(formatted_passages, max_items, MAX_TEXT_BATCH_TOKENS);
+            partition_text_subbatches(formatted_passages, max_items, self.max_request_tokens);
         let mut out = Vec::with_capacity(formatted_passages.len());
         let wave_width = self.slots();
         for wave in subbatches.chunks(wave_width) {
@@ -1338,29 +1340,9 @@ impl SearchBackend for LlamaBackend {
             return Ok(Vec::new());
         }
         let budget = max_soft_tokens.clamp(16, self.caps.vision_detail.max_tokens());
-        let prepared: Vec<Value> = if images.len() == 1 {
-            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            vec![prepare_image_item(images[0], budget)?]
-        } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = images
-                    .iter()
-                    .map(|&rgb| {
-                        scope.spawn(move || {
-                            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                            prepare_image_item(rgb, budget)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| Err(anyhow!("Image payload preparation panicked")))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })?
-        };
+        let prepared: Vec<Value> = prepare_batch_items(images, self.prep_workers, cancel, |rgb| {
+            prepare_image_item(rgb, budget)
+        })?;
         let chunk_size = self.caps.image_batch_size.max(1);
         let chunks: Vec<&[Value]> = prepared.chunks(chunk_size).collect();
         let mut out = Vec::with_capacity(images.len());
@@ -1420,29 +1402,10 @@ impl SearchBackend for LlamaBackend {
         if clips_16k_mono.is_empty() {
             return Ok(Vec::new());
         }
-        let prepared: Vec<Value> = if clips_16k_mono.len() == 1 {
-            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            vec![prepare_audio_item(clips_16k_mono[0])?]
-        } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = clips_16k_mono
-                    .iter()
-                    .map(|&pcm| {
-                        scope.spawn(move || {
-                            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-                            prepare_audio_item(pcm)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| Err(anyhow!("Audio payload preparation panicked")))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })?
-        };
+        let prepared: Vec<Value> =
+            prepare_batch_items(clips_16k_mono, self.prep_workers, cancel, |pcm| {
+                prepare_audio_item(pcm)
+            })?;
         let chunk_size = self.caps.audio_batch_size.max(1);
         let chunks: Vec<&[Value]> = prepared.chunks(chunk_size).collect();
         let mut out = Vec::with_capacity(clips_16k_mono.len());
@@ -1536,6 +1499,48 @@ pub(crate) fn downscale_size_for_budget(
 
 thread_local! {
     static RGB_RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
+}
+
+fn prepare_batch_items<T: Sync>(
+    items: &[T],
+    max_workers: usize,
+    cancel: &AtomicBool,
+    prepare: impl Fn(&T) -> Result<Value> + Sync,
+) -> Result<Vec<Value>> {
+    let workers = max_workers.min(items.len());
+    if workers <= 1 || items.len() <= 1 {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+            out.push(prepare(item)?);
+        }
+        return Ok(out);
+    }
+    let chunk_len = items.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk_len)
+            .map(|slice| {
+                let f = &prepare;
+                scope.spawn(move || {
+                    let mut part = Vec::with_capacity(slice.len());
+                    for item in slice {
+                        ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                        part.push(f(item)?);
+                    }
+                    Ok::<_, anyhow::Error>(part)
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(items.len());
+        for handle in handles {
+            let part = handle
+                .join()
+                .unwrap_or_else(|_| Err(anyhow!("Payload preparation worker panicked")))?;
+            out.extend(part);
+        }
+        Ok(out)
+    })
 }
 
 fn prepare_image_item(rgb: &RgbImage, budget: usize) -> Result<Value> {
@@ -2404,5 +2409,70 @@ mod tests {
             .find(|line| line.contains("\"gpu_failed\""))
             .unwrap();
         assert!(logged.contains("no usable GPU"), "{logged}");
+    }
+
+    #[test]
+    fn build_server_command_applies_resource_budget_flags() {
+        use crate::search::IndexingResources;
+
+        let arg_list =
+            |resources: IndexingResources, use_gpu: bool, with_mmproj: bool| -> Vec<String> {
+                let spec = ServerSpec {
+                    server_bin: PathBuf::from("/opt/llama-server"),
+                    model_path: PathBuf::from("/opt/model.gguf"),
+                    mmproj_path: with_mmproj.then(|| PathBuf::from("/opt/mmproj.gguf")),
+                    key_dir: PathBuf::from("/opt/runtime"),
+                    settings: SearchSettings {
+                        resources,
+                        ..SearchSettings::default()
+                    },
+                    use_gpu,
+                };
+                build_server_command(&spec, 9999, Path::new("/opt/key"))
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect()
+            };
+        let flag_value = |args: &[String], flag: &str| -> Option<String> {
+            args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+        };
+
+        let low_gpu = arg_list(IndexingResources::Low, true, true);
+        assert_eq!(flag_value(&low_gpu, "-np").as_deref(), Some("1"));
+        assert_eq!(flag_value(&low_gpu, "-c").as_deref(), Some("4096"));
+        assert_eq!(flag_value(&low_gpu, "-b").as_deref(), Some("4096"));
+        assert_eq!(flag_value(&low_gpu, "--poll").as_deref(), Some("0"));
+        assert_eq!(
+            flag_value(&low_gpu, "--mtmd-batch-max-tokens").as_deref(),
+            Some("512")
+        );
+        assert!(flag_value(&low_gpu, "-t").is_some());
+        assert!(flag_value(&low_gpu, "-tb").is_some());
+        assert!(flag_value(&low_gpu, "--threads-http").is_some());
+        #[cfg(unix)]
+        assert_eq!(flag_value(&low_gpu, "--prio").as_deref(), Some("-1"));
+
+        let low_text_only = arg_list(IndexingResources::Low, true, false);
+        assert!(flag_value(&low_text_only, "--mtmd-batch-max-tokens").is_none());
+
+        let balanced_gpu = arg_list(IndexingResources::Balanced, true, true);
+        assert_eq!(flag_value(&balanced_gpu, "-np").as_deref(), Some("2"));
+        assert_eq!(flag_value(&balanced_gpu, "-c").as_deref(), Some("8192"));
+        assert_eq!(flag_value(&balanced_gpu, "--poll").as_deref(), Some("0"));
+        assert!(flag_value(&balanced_gpu, "--mtmd-batch-max-tokens").is_none());
+        #[cfg(unix)]
+        assert!(flag_value(&balanced_gpu, "--prio").is_none());
+
+        let max_gpu = arg_list(IndexingResources::Max, true, true);
+        assert_eq!(flag_value(&max_gpu, "-np").as_deref(), Some("4"));
+        assert_eq!(flag_value(&max_gpu, "-c").as_deref(), Some("16384"));
+        assert_eq!(flag_value(&max_gpu, "-b").as_deref(), Some("8192"));
+        assert!(flag_value(&max_gpu, "--poll").is_none());
+        assert!(flag_value(&max_gpu, "-t").is_none());
+
+        let cpu_max = arg_list(IndexingResources::Max, false, false);
+        assert_eq!(flag_value(&cpu_max, "-ngl").as_deref(), Some("0"));
+        assert_eq!(flag_value(&cpu_max, "-np").as_deref(), Some("2"));
+        assert!(flag_value(&cpu_max, "-t").is_some());
     }
 }

@@ -25,24 +25,19 @@ use super::index::{
 use super::pack::{self, ComputeMode, SearchSettings};
 use super::policy::FolderIndexPolicy;
 use super::results::MediaKind;
+use super::throttle::{ResourceBudget, SystemMonitor, SystemPressure};
 use super::{Entry, Inventory, Query, Results};
 
 mod prefetch;
 #[cfg(test)]
 mod prefetch_model;
-use prefetch::prefetched;
+use prefetch::prefetched_with_slots;
 
 const COMMIT_BATCH_FILES: usize = 16;
 const COMMIT_BATCH_MAX_AGE: Duration = Duration::from_millis(500);
-const TEXT_PULL_BATCH: usize = 32;
-const TEXT_BATCH_MAX_BYTES: u64 = 256 * 1024;
 const TEXT_PIPELINE_WINDOW: usize = 64;
-const MEDIA_PULL_BATCH: usize = 8;
 const AUDIO_PIPELINE_WINDOW: usize = 32;
 const IMAGE_PIPELINE_WINDOW: usize = 64;
-const VIDEO_PIPELINE_WINDOW: usize = 8;
-/// Audio files above this size (~60 s uncompressed WAV or long compressed tracks)
-/// run through single-file checkpointing so partial windows survive pause/resume.
 const AUDIO_RESUMABLE_MIN_BYTES: u64 = 12 * 1024 * 1024;
 
 /// Thread-safe handle pointing at the folder the user is actively viewing so
@@ -121,6 +116,7 @@ pub(crate) struct Progress {
     pub slab_changed: bool,
     pub timing: Option<BatchTiming>,
     pub phase: IndexPhase,
+    pub pressure: SystemPressure,
     pub counts: Results,
     pub changes: Vec<Entry>,
     pub removed: Vec<PathBuf>,
@@ -154,10 +150,14 @@ struct BuildCtx<'a> {
     top: NodeId<'a>,
     root: &'a Path,
     settings: SearchSettings,
+    budget: ResourceBudget,
     policy: CheckPolicy,
     actor: Arc<Actor<LiveBackend>>,
     cancel: &'a Arc<AtomicBool>,
     listening: &'a AtomicBool,
+    in_background: Option<&'a AtomicBool>,
+    monitor: SystemMonitor,
+    pressure: SystemPressure,
     priority: Option<&'a PriorityFocus>,
     last_priority_dir: Option<PathBuf>,
     log: &'a Journal,
@@ -225,6 +225,19 @@ impl<'a> BuildCtx<'a> {
         }
     }
 
+    fn pace(&mut self, work_ms: u64) {
+        let in_background = self
+            .in_background
+            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        self.pressure = self.monitor.pace_batch(
+            self.settings.resources,
+            work_ms,
+            in_background,
+            self.use_gpu(),
+            self.cancel,
+        );
+    }
+
     fn emit_phase(
         &mut self,
         phase: IndexPhase,
@@ -237,6 +250,7 @@ impl<'a> BuildCtx<'a> {
             slab_changed: std::mem::take(&mut self.slab_changed_since_publish),
             timing: self.pending_timing.take(),
             phase,
+            pressure: self.pressure,
             counts,
             changes: std::mem::take(&mut self.changes),
             removed: Vec::new(),
@@ -384,6 +398,7 @@ impl<'a> BuildCtx<'a> {
                             slab_changed: std::mem::take(&mut self.slab_changed_since_publish),
                             timing: self.pending_timing.take(),
                             phase,
+                            pressure: self.pressure,
                             removed: Vec::new(),
                         });
                         self.last_publish = Instant::now();
@@ -409,6 +424,7 @@ impl<'a> BuildCtx<'a> {
             });
             self.record_entry(entry);
             self.flush_slab_batch();
+            self.pace(elapsed);
         }
         Ok(())
     }
@@ -573,6 +589,9 @@ impl<'a> BuildCtx<'a> {
             io_ms: timing.io_ms,
             infer_ms: timing.infer_ms,
         });
+        if committed > 0 || timing.infer_ms > 0 {
+            self.pace(timing.io_ms.saturating_add(timing.infer_ms));
+        }
         db.begin_batch()?;
         Ok(())
     }
@@ -700,7 +719,7 @@ impl<'a> BuildCtx<'a> {
         warm: &WarmSnapshot,
         inventory: &mut Inventory<'a>,
     ) -> Result<Vec<(NodeId<'a>, PreparedFile)>> {
-        let pulled = inventory.next_batch(VIDEO_PIPELINE_WINDOW);
+        let pulled = inventory.next_batch(self.budget.video_pipeline_window);
         let mut videos = Vec::with_capacity(pulled.len());
         for (id, _) in pulled {
             ensure!(!self.cancel.load(Ordering::Relaxed), "Paused");
@@ -798,11 +817,18 @@ impl<'a> BuildCtx<'a> {
                 .collect();
             decode(&inputs)
         };
-        let (left, outcome) = prefetched(window.batches, prepare, |items, decoded| {
-            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            self.consume_prefetched_batch(db, inventory, media, items, decoded, &embed, publish)?;
-            Ok(!self.is_priority_stale())
-        });
+        let (left, outcome) = prefetched_with_slots(
+            self.budget.prefetch_slots,
+            window.batches,
+            prepare,
+            |items, decoded| {
+                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                self.consume_prefetched_batch(
+                    db, inventory, media, items, decoded, &embed, publish,
+                )?;
+                Ok(!self.is_priority_stale())
+            },
+        );
         outcome?;
         let mut returned: Vec<NodeId<'a>> = left.into_iter().flatten().map(|(id, _)| id).collect();
         if !returned.is_empty() || self.is_priority_stale() {
@@ -886,6 +912,14 @@ impl<'a> BuildCtx<'a> {
         }
         let phase = self.inference_phase(media);
         self.emit_phase(phase, counts, publish);
+        if committed > 0 || infer_ms > 0 {
+            let work_ms = if self.budget.prefetch_slots == 0 {
+                io_ms.saturating_add(infer_ms)
+            } else {
+                infer_ms.max(io_ms)
+            };
+            self.pace(work_ms);
+        }
         Ok(())
     }
 
@@ -904,19 +938,26 @@ impl<'a> BuildCtx<'a> {
 
         let cancel = self.cancel;
         let media_vectors_enabled = self.policy.media_vectors_enabled;
-        let decode = |(_, prepared): &(NodeId<'a>, PreparedFile)| {
+        let resources = self.settings.resources;
+        let decode = move |(_, prepared): &(NodeId<'a>, PreparedFile)| {
             encoder::decode_video_for_index(
                 &prepared.path,
                 Path::new(&prepared.key),
                 media_vectors_enabled,
+                resources,
                 cancel,
             )
         };
-        let (left, outcome) = prefetched(videos, decode, |(id, prepared), decoded| {
-            ensure!(!cancel.load(Ordering::Relaxed), "Paused");
-            self.consume_prefetched_video(db, inventory, id, &prepared, decoded, publish)?;
-            Ok(!self.is_priority_stale())
-        });
+        let (left, outcome) = prefetched_with_slots(
+            self.budget.prefetch_slots,
+            videos,
+            decode,
+            |(id, prepared), decoded| {
+                ensure!(!cancel.load(Ordering::Relaxed), "Paused");
+                self.consume_prefetched_video(db, inventory, id, &prepared, decoded, publish)?;
+                Ok(!self.is_priority_stale())
+            },
+        );
         outcome?;
         let left_ids = left.into_iter().map(|(id, _)| id);
         inventory.push_front_batch(MediaKind::Video, left_ids.collect::<Vec<_>>().into_iter());
@@ -1013,8 +1054,45 @@ impl<'a> BuildCtx<'a> {
             });
             self.record_entry(entry);
             self.flush_slab_batch();
+            self.pace(io_ms.saturating_add(infer_ms));
         }
         Ok(())
+    }
+
+    fn drain_pipelined_images(
+        &mut self,
+        db: &mut Index,
+        warm: &WarmSnapshot,
+        inventory: &mut Inventory<'a>,
+        publish: &mut impl FnMut(Progress),
+    ) -> Result<()> {
+        let cancel = self.cancel;
+        let resources = self.settings.resources;
+        let vision_tokens = self.policy.image_vision_tokens;
+        let window = self.probe_batch_window(
+            db,
+            warm,
+            inventory,
+            WindowSpec {
+                media: MediaKind::Image,
+                window: IMAGE_PIPELINE_WINDOW,
+                pull_limit: self.budget.media_pull_batch,
+                max_bytes: None,
+            },
+        )?;
+        self.run_pipelined_window::<DecodedImageBatch>(
+            db,
+            inventory,
+            MediaKind::Image,
+            window,
+            move |inputs| {
+                encoder::decode_image_files_batch(inputs, vision_tokens, resources, cancel, |_| {})
+            },
+            move |actor, decoded, cancel, on_stage| {
+                encoder::embed_decoded_image_batch(actor, decoded, vision_tokens, cancel, on_stage)
+            },
+            publish,
+        )
     }
 
     fn drain_pipelined_kind(
@@ -1026,39 +1104,10 @@ impl<'a> BuildCtx<'a> {
         publish: &mut impl FnMut(Progress),
     ) -> Result<bool> {
         let cancel = self.cancel;
+        let resources = self.settings.resources;
         match kind {
             MediaKind::Image if self.policy.media_vectors_enabled => {
-                let window = self.probe_batch_window(
-                    db,
-                    warm,
-                    inventory,
-                    WindowSpec {
-                        media: MediaKind::Image,
-                        window: IMAGE_PIPELINE_WINDOW,
-                        pull_limit: MEDIA_PULL_BATCH,
-                        max_bytes: None,
-                    },
-                )?;
-                let vision_tokens = self.policy.image_vision_tokens;
-                self.run_pipelined_window::<DecodedImageBatch>(
-                    db,
-                    inventory,
-                    MediaKind::Image,
-                    window,
-                    move |inputs| {
-                        encoder::decode_image_files_batch(inputs, vision_tokens, cancel, |_| {})
-                    },
-                    move |actor, decoded, cancel, on_stage| {
-                        encoder::embed_decoded_image_batch(
-                            actor,
-                            decoded,
-                            vision_tokens,
-                            cancel,
-                            on_stage,
-                        )
-                    },
-                    publish,
-                )?;
+                self.drain_pipelined_images(db, warm, inventory, publish)?;
                 Ok(true)
             }
             MediaKind::Text => {
@@ -1069,8 +1118,8 @@ impl<'a> BuildCtx<'a> {
                     WindowSpec {
                         media: MediaKind::Text,
                         window: TEXT_PIPELINE_WINDOW,
-                        pull_limit: TEXT_PULL_BATCH,
-                        max_bytes: Some(TEXT_BATCH_MAX_BYTES),
+                        pull_limit: self.budget.text_pull_batch,
+                        max_bytes: Some(self.budget.text_batch_max_bytes),
                     },
                 )?;
                 self.run_pipelined_window::<DecodedTextBatch>(
@@ -1078,7 +1127,9 @@ impl<'a> BuildCtx<'a> {
                     inventory,
                     MediaKind::Text,
                     window,
-                    move |inputs| encoder::decode_text_files_batch(inputs, cancel, |_| {}),
+                    move |inputs| {
+                        encoder::decode_text_files_batch(inputs, resources, cancel, |_| {})
+                    },
                     |actor, decoded, cancel, on_stage| {
                         encoder::embed_decoded_text_batch(actor, decoded, cancel, on_stage)
                     },
@@ -1094,7 +1145,7 @@ impl<'a> BuildCtx<'a> {
                     WindowSpec {
                         media: MediaKind::Audio,
                         window: AUDIO_PIPELINE_WINDOW,
-                        pull_limit: MEDIA_PULL_BATCH,
+                        pull_limit: self.budget.media_pull_batch,
                         max_bytes: None,
                     },
                 )?;
@@ -1103,7 +1154,9 @@ impl<'a> BuildCtx<'a> {
                     inventory,
                     MediaKind::Audio,
                     window,
-                    move |inputs| encoder::decode_audio_files_batch(inputs, cancel, |_| {}),
+                    move |inputs| {
+                        encoder::decode_audio_files_batch(inputs, resources, cancel, |_| {})
+                    },
                     |actor, decoded, cancel, on_stage| {
                         encoder::embed_decoded_audio_batch(actor, decoded, cancel, on_stage)
                     },
@@ -1142,7 +1195,7 @@ impl<'a> BuildCtx<'a> {
             if !self.drain_pipelined_kind(db, warm, inventory, next_kind, publish)? {
                 let pull_limit = match next_kind {
                     MediaKind::Video => 1,
-                    _ => MEDIA_PULL_BATCH,
+                    _ => self.budget.media_pull_batch,
                 };
                 let batch = inventory.next_batch(pull_limit);
                 self.index_metadata_only(db, inventory, batch)?;
@@ -1156,7 +1209,7 @@ impl<'a> BuildCtx<'a> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "build accepts the store, settings, folder policy, listing, cancellation, search listener, optional active-folder focus, and progress sink"
+    reason = "build accepts the store, settings, folder policy, listing, cancellation, search listener, background flag, active-folder focus, and progress sink"
 )]
 pub(crate) fn build(
     store: &Path,
@@ -1166,6 +1219,7 @@ pub(crate) fn build(
     root: &Path,
     cancel: &Arc<AtomicBool>,
     listening: &AtomicBool,
+    in_background: Option<&AtomicBool>,
     priority: Option<&PriorityFocus>,
     mut publish: impl FnMut(Progress),
 ) -> Result<()> {
@@ -1198,6 +1252,7 @@ pub(crate) fn build(
                     slab_changed: false,
                     timing: None,
                     phase: IndexPhase::Scanning { scanned, total },
+                    pressure: SystemPressure::Normal,
                     counts: Results {
                         complete: false,
                         ..Results::default()
@@ -1214,6 +1269,7 @@ pub(crate) fn build(
             slab_changed: false,
             timing: None,
             phase: IndexPhase::Checking,
+            pressure: SystemPressure::Normal,
             counts,
             changes: Vec::new(),
             removed: Vec::new(),
@@ -1226,10 +1282,14 @@ pub(crate) fn build(
             top,
             root,
             settings,
+            budget: ResourceBudget::for_settings(settings),
             policy,
             actor,
             cancel,
             listening,
+            in_background,
+            monitor: SystemMonitor::new(),
+            pressure: SystemPressure::Normal,
             priority,
             last_priority_dir: None,
             log,
@@ -1284,6 +1344,7 @@ fn finalize_build(
         slab_changed,
         timing: ctx.pending_timing.take(),
         phase: IndexPhase::Finalizing,
+        pressure: SystemPressure::Normal,
         counts,
         changes: ctx.changes,
         removed,
@@ -1313,7 +1374,7 @@ mod tests {
 
     use super::*;
     use crate::search::encoder::WIDTH;
-    use crate::search::pack::{ComputeMode, ModelProfile, VisionDetail};
+    use crate::search::pack::{ComputeMode, IndexingResources, ModelProfile, VisionDetail};
 
     fn bench_settings(store: &Path) -> SearchSettings {
         let profile = match std::env::var("STRIKEBRAIN_BENCH_PROFILE").ok().as_deref() {
@@ -1325,6 +1386,11 @@ mod tests {
             Some("cpu") => ComputeMode::Cpu,
             _ => ComputeMode::Auto,
         };
+        let resources = match std::env::var("STRIKEBRAIN_BENCH_RESOURCES").ok().as_deref() {
+            Some("low") => IndexingResources::Low,
+            Some("balanced") => IndexingResources::Balanced,
+            _ => IndexingResources::Max,
+        };
         let vision_detail = match std::env::var("STRIKEBRAIN_BENCH_VISION").ok().as_deref() {
             Some("fast" | "70") => VisionDetail::Fast,
             Some("detailed" | "280") => VisionDetail::Detailed,
@@ -1333,6 +1399,7 @@ mod tests {
         SearchSettings {
             profile,
             compute,
+            resources,
             media_enabled: true,
             vision_detail,
         }
@@ -1358,6 +1425,7 @@ mod tests {
             &root,
             &cancel,
             &false.into(),
+            None,
             None,
             |p| {
                 intra_file_updates += usize::from(p.counts.active_file.is_some());
@@ -1418,6 +1486,7 @@ mod tests {
             &cancel,
             &AtomicBool::new(true),
             None,
+            None,
             |p| {
                 assert!(
                     p.changes.is_empty(),
@@ -1472,6 +1541,7 @@ mod tests {
             &cancel,
             &cancel,
             None,
+            None,
             |_| {
                 cancel.store(true, Ordering::Relaxed);
             },
@@ -1488,6 +1558,7 @@ mod tests {
                 &root,
                 &cancel,
                 &cancel,
+                None,
                 None,
                 |p| assert!(!p.counts.complete)
             )
@@ -1562,6 +1633,7 @@ mod tests {
             &root,
             &cancel,
             &false.into(),
+            None,
             None,
             |progress| last = Some(progress.counts),
         )
@@ -1656,6 +1728,7 @@ mod tests {
             &cancel,
             &false.into(),
             None,
+            None,
             |progress| pruned.extend(progress.removed),
         )
         .unwrap();
@@ -1715,10 +1788,14 @@ mod tests {
                     top: tree.find_abs(&self.root).unwrap(),
                     root: &self.root,
                     settings: self.settings,
+                    budget: ResourceBudget::for_settings(self.settings),
                     policy: self.policy,
                     actor: actor::for_store(&self.store, self.settings),
                     cancel,
                     listening: &false.into(),
+                    in_background: None,
+                    monitor: SystemMonitor::new(),
+                    pressure: SystemPressure::Normal,
                     priority: None,
                     last_priority_dir: None,
                     log,
@@ -1776,6 +1853,7 @@ mod tests {
                 &self.root,
                 &cancel,
                 &false.into(),
+                None,
                 None,
                 |_| {},
             )
@@ -1906,6 +1984,7 @@ mod tests {
             &root,
             &cancel,
             &false.into(),
+            None,
             None,
             |progress| last = Some(progress.counts),
         )

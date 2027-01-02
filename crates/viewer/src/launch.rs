@@ -162,6 +162,7 @@ pub fn open_main_window(
         indexing_paused: saved.indexing_paused,
         model_profile: saved.model_profile,
         compute_mode: saved.compute_mode,
+        indexing_resources: saved.indexing_resources,
         media_indexing: saved.media_indexing,
         vision_detail: saved.vision_detail,
         index_executor: None,

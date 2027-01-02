@@ -84,6 +84,7 @@ fn full(root: &Path) -> Saved {
         indexing_paused: true,
         model_profile: Some(crate::ModelProfile::FullBf16),
         compute_mode: crate::ComputeMode::Cpu,
+        indexing_resources: crate::IndexingResources::Low,
         media_indexing: crate::MediaIndexing::Disabled,
         vision_detail: crate::VisionDetail::Detailed,
         check_updates: false,
@@ -165,6 +166,7 @@ fn a_state_survives_the_trip_through_json() {
     assert!(text.contains("\"tile_size\": 240.0"), "{text}");
     assert!(text.contains("\"tile_crop\": \"fill\""), "{text}");
     assert!(text.contains("\"compute_mode\": \"cpu\""), "{text}");
+    assert!(text.contains("\"indexing_resources\": \"low\""), "{text}");
     assert!(text.contains("\"media_indexing\": \"disabled\""), "{text}");
     assert!(text.contains("\"vision_detail\": \"detailed\""), "{text}");
     assert!(text.contains("\"excluded_subfolders\""), "{text}");
@@ -344,6 +346,7 @@ fn unknown_enum_values_fall_back_to_defaults_and_keep_the_rest() {
             "content_indexing": "scheduled",
             "model_profile": "ultra-fp64",
             "compute_mode": "npu",
+            "indexing_resources": "turbo",
             "media_indexing": "selective",
             "vision_detail": "extreme",
             "appearance": "oled",
@@ -371,6 +374,7 @@ fn unknown_enum_values_fall_back_to_defaults_and_keep_the_rest() {
     assert!(!saved.indexing_paused);
     assert_eq!(saved.model_profile, None);
     assert_eq!(saved.compute_mode, crate::ComputeMode::Auto);
+    assert_eq!(saved.indexing_resources, crate::IndexingResources::Balanced);
     assert_eq!(saved.media_indexing, crate::MediaIndexing::Enabled);
     assert_eq!(saved.vision_detail, crate::VisionDetail::Balanced);
     assert_eq!(saved.appearance, crate::Appearance::System);
@@ -782,6 +786,7 @@ fn a_snapshot_names_each_folder_in_order() {
         indexing_paused: false,
         model_profile: None,
         compute_mode: crate::ComputeMode::Auto,
+        indexing_resources: crate::IndexingResources::Balanced,
         media_indexing: crate::MediaIndexing::Enabled,
         vision_detail: crate::VisionDetail::Balanced,
         check_updates: false,
@@ -867,6 +872,7 @@ fn timing_saving_a_hundred_thousand_checked_files() {
             indexing_paused: false,
             model_profile: None,
             compute_mode: crate::ComputeMode::Auto,
+            indexing_resources: crate::IndexingResources::Balanced,
             media_indexing: crate::MediaIndexing::Enabled,
             vision_detail: crate::VisionDetail::Balanced,
             check_updates: true,

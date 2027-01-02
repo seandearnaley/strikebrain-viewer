@@ -269,6 +269,37 @@ impl MediaIndexing {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndexingResources {
+    Low,
+    #[default]
+    Balanced,
+    Max,
+}
+
+impl IndexingResources {
+    pub(crate) const ALL: [Self; 3] = [Self::Low, Self::Balanced, Self::Max];
+
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Balanced => "balanced",
+            Self::Max => "max",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Balanced => "Balanced",
+            Self::Max => "Max",
+        }
+    }
+}
+
 /// Complete user-configurable local search engine settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SearchSettings {
@@ -276,6 +307,7 @@ pub struct SearchSettings {
     pub profile: ModelProfile,
     /// Hardware acceleration preference (`Auto` GPU or `Cpu`).
     pub compute: ComputeMode,
+    pub resources: IndexingResources,
     /// Whether multimodal media indexing (images, audio, video) is enabled.
     pub media_enabled: bool,
     /// Vision soft-token budget for still images.
@@ -287,6 +319,7 @@ impl Default for SearchSettings {
         Self {
             profile: ModelProfile::BalancedQ8,
             compute: ComputeMode::Auto,
+            resources: IndexingResources::Balanced,
             media_enabled: true,
             vision_detail: VisionDetail::Balanced,
         }
