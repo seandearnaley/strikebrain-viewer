@@ -70,7 +70,7 @@ export const Dialogs = () => {
         preview.current?.showModal
       ) {
         event.preventDefault();
-        setPicture({ src: link.href, alt: image.alt });
+        setPicture({ src: image.currentSrc || link.href, alt: image.alt });
         setZoomed(false);
         preview.current.showModal();
       }
@@ -115,9 +115,9 @@ export const Dialogs = () => {
         }}
         closedby="any"
       >
-        <div className="bar">
-          <h2 id="movie-title">Strikebrain Viewer tour</h2>
-          <Link href="/tour">Read the tour</Link>
+        <div className="bar-top">
+          <h2 id="movie-title">Tour</h2>
+          <Link href="/tour">Transcript</Link>
           <button
             type="button"
             className="close"
@@ -143,7 +143,7 @@ export const Dialogs = () => {
           }}
         />
         <p className="failure" hidden={!failure}>
-          Playback unavailable. <Link href="/tour">Read the tour</Link> or{" "}
+          Playback unavailable. <Link href="/tour">Transcript</Link> or{" "}
           <a href={media("tour.mp4")}>open the video</a>.
         </p>
         <div className="transport">
@@ -198,7 +198,7 @@ export const Dialogs = () => {
         closedby="any"
         aria-labelledby="photo-title"
       >
-        <div className="bar">
+        <div className="bar-top">
           <h2 id="photo-title">Viewer preview</h2>
           <button
             type="button"

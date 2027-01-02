@@ -1,34 +1,30 @@
 # Expedition artwork and captures
 
-## Native app
+## The page
 
-All Viewer windows are actual dark-mode GPUI frames from Strikebrain Viewer 0.17.0 at `e53617bb47144b0b4ebc0e31ad08b6b47959cba4`. A temporary checkout extended the existing [offscreen harness](../crates/viewer/tests/shots.rs) to open the sample folder, run Viewer actions and save frames via `just shot` on macOS. The harness used 1060 × 454 and 1060 × 600 logical windows at 2× scale. The website and Remotion source use compressed WebP copies. The UI, thumbnails, inspector, index, results, Atlas and duplicate review all came from Viewer. The film adds editorial cuts, a pointer, zooms and titles. Its pacing does not measure application speed.
+Every capture in [public/media/app](public/media/app/) is a GPUI frame from Strikebrain Viewer 0.20.2 at `93c7b3a`, in the app's light and dark themes. A temporary copy of the source replaced the [offscreen harness](../crates/viewer/tests/shots.rs)'s `main` with one that opens the sample folder, uses the app through its keys and buttons, hides the sidebar and saves frames at 2× scale. The wide captures are 1000 × 620 logical windows, and the slim ones for phones are 430 × 560. Storage is cropped below the line that shows the disk's free space. Atlas is one 430 × 374 window. The list of files beside the first capture is drawn by the page, with the names, sizes and icons the app shows.
+
+Searches ran against a temporary index of the sample folder, with the installed Balanced Q8 model and its media encoder. Each search types its words one frame at a time and then cuts to the finished results, so its pace does not measure the app's speed. “hiker in orange” and “tent under the stars” use the Images filter. “winding forest road” searches every kind.
+
+[lib/captures.ts](lib/captures.ts) names each capture, its sizes and its alternative text. Stills are WebP at quality 84. The animations are made with `img2webp -loop 1` at quality 58 to 76, and each has a still beside it for reduced motion.
+
+## The film
+
+The Viewer windows in the film are actual dark-mode GPUI frames from Strikebrain Viewer 0.17.0 at `e53617bb47144b0b4ebc0e31ad08b6b47959cba4`. A temporary checkout extended the existing [offscreen harness](../crates/viewer/tests/shots.rs) to open the sample folder, run Viewer actions and save frames via `just shot` on macOS. The harness used 1060 × 454 and 1060 × 600 logical windows at 2× scale. The Remotion source uses compressed WebP copies. The UI, thumbnails, inspector, index, results, Atlas and duplicate review all came from Viewer. The film adds editorial cuts, a pointer, zooms and titles. Its pacing does not measure application speed.
 
 The session used temporary `STRIKEBRAIN_VIEWER_STATE` and `STRIKEBRAIN_VIEWER_SEARCH_DIR` paths. Only the installed Balanced Q8 and matching media encoder model files were copied to the temporary model store. The installed Viewer bundle provided llama-server. The demonstration used an independent index of the [fictional Expedition library](public/media/Expedition.zip). The Folders tab reported 41 indexed and one excluded.
 
 A separate Viewer CLI search for “hiker in orange” with limit 5 reported profile `balanced-q8`, `semantic_used=true`, `up_to_date=true` and no warnings. The all-kinds search returned the field notes first. Its three image hits in order were DSC_0027.jpg, Archive/Prints/Final.jpg and DSC_0028.jpg. All three were semantic matches. The app capture uses the Images filter. Rankings and Atlas geometry can vary with the model and folder contents.
 
-## Animated backdrop
-
-[The canvas renderer](lib/field.ts) draws a central query, with pulses traveling to the five matches from the same Balanced search. Their sizes and glow use the CLI’s rounded similarity scores. Field notes.md scored 69%, DSC_0027.jpg 76%, Final.jpg 72%, DSC_0028.jpg 72% and Crossing.mp4 71%. The hybrid ranking also considers text matches. The curves, small constellations and point locations are illustrations. The genuine Atlas projection appears inside Viewer.
-
-The website draws the field on demand and pauses it offscreen, behind dialogs and when the tab is hidden. The header control pauses both fields. With reduced motion the site shows a still frame. Remotion draws the same field at a fixed time for each video frame.
-
 ## Media and attribution
 
 - The fuchsia lightning mark comes from [Strikebrain-Mark.svg](../brand/Strikebrain-Production-Pack/vectors/Strikebrain-Mark.svg). The local Geist variable font is a web subset. Its [SIL OFL](public/Geist-OFL.txt) accompanies the site.
 - Interface icons use [Lucide](https://lucide.dev/) under the [included licenses](public/Lucide-license.txt). GitHub, Linux and Apple symbols come from [Simple Icons](https://simpleicons.org/) (CC0). The Windows symbol uses four squares. Marks identify their respective products.
-- The built-in ImageGen tool produced the original layout study, the hiker photograph and a sheet of supporting images. The study guided the layout and color palette. The expedition photographs appear inside the captured app and the sample folder. The backdrop is drawn in code.
+- The built-in ImageGen tool produced the hiker photograph and a sheet of supporting images. They appear inside the captured app and the sample folder.
 - Expedition includes original synthetic field notes, a PDF, route data, sample Rust code, an H.264 sequence made from the generated stills and a synthetic wind waveform. There is no music or personal media. The field materials describe an imaginary route.
 - [Remotion inputs](tour/public/frames/) include the stills, motion steps for the waveform, video scrubbing, typed search, Atlas navigation and synchronized zoom. They are sufficient to re-render the edit without running the app.
 
 # ImageGen prompt record
-
-## Layout study
-
-```text
-Create one polished high fidelity website UI design concept screenshot, portrait overview of the whole responsive desktop product site from top header through all sections in a single coherent editorial page. Width 1440 at scale, max detail. For "Strikebrain Viewer", a free native Rust file viewer for creative people who mix media. Bold, fun, restrained, cinematic and very legible. Design as if by a leading Swiss studio. Use Geist typography, tightly tracked, balanced. Fully code-native typography and controls, plus separable photographic elements. At top: an immersive edge to edge cinematic panorama of a mountain sunset, almost-black ultramarine sky at top through cobalt to vivid pink, coral and tangerine wisps of clouds on the horizon above dramatic dark mountain peaks on the sides flanking the centered product screenshot, near-black foreground blending into solid deep near-black ink below. Top header airy, inset. Left fuchsia circular lightning logo and 'Strikebrain Viewer' bold in white. Right quiet white links Features, Embeddings, Guide ↗, GitHub ↗ with GitHub icon. Centered white hero type, NO eyebrow or badge, big bold tightly spaced on one line "All your files. One viewer." Below: "A fast, native Rust viewer for images, audio, video, code and documents. Built for macOS, Windows and Linux." On next line large white rounded Download button with down arrow, plus translucent subtle outlined rounded button with play triangle 'Watch tour  1:12'. Directly below a prominent flat macOS dark app window 72% site width, soft shadow and fine edge. Inside this real capture placement: minimal warm charcoal file tree on left with names of expedition files and title bar, huge breathtaking edge-to-edge photograph of a lone tiny red-orange jacketed hiker on a rocky ridge in front of peaks glowing warm orange. The app must own the opening. A slim centered row of 6 minimal icon selectors Image, Gallery, Audio, Compare, Search, Atlas below shot. Below hero, important downstream sections on near-black: left large 'Find it by memory.' short copy explaining the optional local embedding engine, three ruled selectable rows 'Describe a scene', 'Find Similar', 'Explore Atlas' alongside a screenshot of search results of related alpine photographs on right. Then 'Inside the viewer' with an understated ruled accordion index of the full feature set by workflow with small plus icons and muted small chapter timestamps. Finish with another atmospheric glimmer of the mountain photograph, centered 'Download Strikebrain Viewer' above three simple platform download columns Mac Windows Linux, quiet footer. No card grids or extra graphics, no fake metrics or fake claims, no devices, no browser frame, no design annotations. Dense enough to be a real web product with ample negative space. Need the full page as a coordinated design system, all elements separate for HTML and the real screenshot placements are references only.
-```
 
 ## Lead photograph
 
