@@ -29,6 +29,7 @@ mod policy;
 mod results;
 pub(crate) mod slab;
 pub(crate) mod slab_cache;
+pub(crate) mod throttle;
 
 pub use cli::{CLI_SEARCH_SUBCOMMAND, run_cli_search};
 pub(crate) use hybrid::{HybridRequest, SearchScope};
@@ -39,7 +40,9 @@ pub(crate) use index::{
 use inventory::Inventory;
 pub(crate) use inventory::estimate_source_counts;
 pub(crate) use library::{BatchTiming, IndexPhase, PriorityFocus};
-pub use pack::{ComputeMode, MediaIndexing, ModelProfile, SearchSettings, VisionDetail};
+pub use pack::{
+    ComputeMode, IndexingResources, MediaIndexing, ModelProfile, SearchSettings, VisionDetail,
+};
 pub(crate) use pack::{
     ModelStatus, core_total_for as core_total, discard_for as discard,
     discard_media_for as discard_media, installed_for as installed,

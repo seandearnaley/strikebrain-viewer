@@ -26,8 +26,8 @@ use explorer::{KindFilter, SavedFolder, Sort, ViewSnapshot};
 use gpui_kit::{Bounds, Pixels, WindowBounds, point, size};
 
 use crate::search::{
-    ComputeMode, FolderIndexPolicy, MediaIndexing, ModelProfile, SearchMode, SeedPolarity,
-    Sensitivity, VisionDetail,
+    ComputeMode, FolderIndexPolicy, IndexingResources, MediaIndexing, ModelProfile, SearchMode,
+    SeedPolarity, Sensitivity, VisionDetail,
 };
 use crate::state::{Launch, StageView, WelcomeTips};
 use crate::theme::Appearance;
@@ -188,6 +188,7 @@ pub struct Saved {
     pub model_profile: Option<ModelProfile>,
     /// Preferred hardware compute mode for local embeddings (`Auto` GPU or `Cpu`).
     pub compute_mode: ComputeMode,
+    pub indexing_resources: IndexingResources,
     /// Whether multimodal media indexing (images, audio, video) is enabled.
     pub media_indexing: MediaIndexing,
     /// Vision soft-token budget for still images.
@@ -217,6 +218,7 @@ impl Default for Saved {
             indexing_paused: false,
             model_profile: None,
             compute_mode: ComputeMode::Auto,
+            indexing_resources: IndexingResources::Balanced,
             media_indexing: MediaIndexing::Enabled,
             vision_detail: VisionDetail::Balanced,
             last_update_check: None,
@@ -258,6 +260,7 @@ pub struct Plan {
     pub model_profile: Option<ModelProfile>,
     /// Preferred hardware compute mode for local embeddings (`Auto` GPU or `Cpu`).
     pub compute_mode: ComputeMode,
+    pub indexing_resources: IndexingResources,
     /// Whether multimodal media indexing (images, audio, video) is enabled.
     pub media_indexing: MediaIndexing,
     /// Vision soft-token budget for still images.
@@ -357,6 +360,7 @@ pub(crate) fn plan_launch_resolved(
         indexing_paused: saved.indexing_paused,
         model_profile: saved.model_profile,
         compute_mode: saved.compute_mode,
+        indexing_resources: saved.indexing_resources,
         media_indexing: saved.media_indexing,
         vision_detail: saved.vision_detail,
         last_update_check: saved.last_update_check,
@@ -476,6 +480,7 @@ pub(crate) struct Snapshot {
     pub(crate) indexing_paused: bool,
     pub(crate) model_profile: Option<ModelProfile>,
     pub(crate) compute_mode: ComputeMode,
+    pub(crate) indexing_resources: IndexingResources,
     pub(crate) media_indexing: MediaIndexing,
     pub(crate) vision_detail: VisionDetail,
     pub(crate) last_update_check: Option<u64>,
@@ -549,6 +554,7 @@ impl Snapshot {
             indexing_paused: self.indexing_paused,
             model_profile: self.model_profile,
             compute_mode: self.compute_mode,
+            indexing_resources: self.indexing_resources,
             media_indexing: self.media_indexing,
             vision_detail: self.vision_detail,
             last_update_check: self.last_update_check,
@@ -916,6 +922,7 @@ impl Versions<'_, Saved> {
             indexing_paused: self.pick(|s| s.indexing_paused),
             model_profile: self.pick(|s| s.model_profile),
             compute_mode: self.pick(|s| s.compute_mode),
+            indexing_resources: self.pick(|s| s.indexing_resources),
             media_indexing: self.pick(|s| s.media_indexing),
             vision_detail: self.pick(|s| s.vision_detail),
             last_update_check: self.pick(|s| s.last_update_check),

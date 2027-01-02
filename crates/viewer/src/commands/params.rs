@@ -345,6 +345,20 @@ pub(crate) struct SubfolderPolicyParam {
     pub(crate) excluded: bool,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IndexingResourcesArg {
+    Low,
+    Balanced,
+    Max,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IndexingResourcesParam {
+    pub(crate) resources: IndexingResourcesArg,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RebindShortcutParam {

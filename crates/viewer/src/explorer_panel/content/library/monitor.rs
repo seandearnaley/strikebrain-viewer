@@ -21,7 +21,7 @@ use super::{
 };
 use crate::explorer_panel::grouped;
 use crate::keys::ManageContentSearch;
-use crate::search::{IndexPhase, VisionDetail};
+use crate::search::{IndexPhase, IndexingResources, SearchSettings, VisionDetail};
 use crate::theme::TABULAR_FIGURES;
 
 /// Hoverable two-row sidebar footer trigger for [`Popover`], preserving stable
@@ -271,9 +271,7 @@ fn render_monitor_body(panel: &Entity<ExplorerPanel>, cx: &Context<PopoverState>
         }
     }
 
-    if settings.media_enabled {
-        root = root.child(render_vision_quick_row(panel, settings.vision_detail, cx));
-    }
+    root = root.child(render_quick_settings(panel, settings, cx));
 
     if !this.content.library.sources.is_empty() {
         root = root.child(render_folder_queue(
@@ -656,6 +654,65 @@ fn metric_tile(label: &'static str, value: String, sub: Option<String>, cx: &App
         .into_any_element()
 }
 
+fn render_quick_settings(
+    panel: &Entity<ExplorerPanel>,
+    settings: SearchSettings,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    v_flex()
+        .w_full()
+        .gap_1p5()
+        .pt_2()
+        .border_t_1()
+        .border_color(theme.border)
+        .child(render_resources_quick_row(panel, settings.resources, cx))
+        .when(settings.media_enabled, |col| {
+            col.child(render_vision_quick_row(panel, settings.vision_detail, cx))
+        })
+        .into_any_element()
+}
+
+fn render_resources_quick_row(
+    panel: &Entity<ExplorerPanel>,
+    active: IndexingResources,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let buttons = IndexingResources::ALL.map(|resources| {
+        let id = match resources {
+            IndexingResources::Low => "monitor-resources-low",
+            IndexingResources::Balanced => "monitor-resources-balanced",
+            IndexingResources::Max => "monitor-resources-max",
+        };
+        let switch_panel = panel.clone();
+        Button::new(id)
+            .label(resources.label())
+            .selected(resources == active)
+            .on_click(move |_, _, cx| {
+                switch_panel.update(cx, |this, cx| this.select_indexing_resources(resources, cx));
+            })
+    });
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Resources"),
+        )
+        .child(
+            ButtonGroup::new("monitor-indexing-resources")
+                .xsmall()
+                .outline()
+                .children(buttons),
+        )
+        .into_any_element()
+}
+
 fn render_vision_quick_row(
     panel: &Entity<ExplorerPanel>,
     active: VisionDetail,
@@ -681,9 +738,6 @@ fn render_vision_quick_row(
         .items_center()
         .justify_between()
         .gap_2()
-        .pt_2()
-        .border_t_1()
-        .border_color(theme.border)
         .child(
             div()
                 .text_xs()

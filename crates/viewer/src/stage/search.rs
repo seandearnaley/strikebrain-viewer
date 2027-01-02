@@ -337,6 +337,7 @@ impl StageSearch {
         let settings = SearchSettings {
             profile,
             compute: session.compute_mode,
+            resources: session.indexing_resources,
             media_enabled: session.media_indexing.is_enabled(),
             vision_detail: session.vision_detail,
         };

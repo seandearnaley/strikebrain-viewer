@@ -714,6 +714,9 @@ fn index_settings_switches_profiles_compute_vision_media_and_persists(cx: &mut T
         assert!(w.find("profile-full-bf16").visible());
         assert!(w.find("compute-auto").visible());
         assert!(w.find("compute-cpu").visible());
+        assert!(w.find("resources-low").visible());
+        assert!(w.find("resources-balanced").visible());
+        assert!(w.find("resources-max").visible());
         assert!(w.find("vision-fast").visible());
         assert!(w.find("vision-balanced").visible());
         assert!(w.find("vision-detailed").visible());
@@ -727,6 +730,7 @@ fn index_settings_switches_profiles_compute_vision_media_and_persists(cx: &mut T
     // Switching profile, compute mode, image detail, and media toggle persists to state.json.
     crate::click(cx, window, "profile-full-bf16");
     crate::click(cx, window, "compute-cpu");
+    crate::click(cx, window, "resources-low");
     crate::click(cx, window, "vision-detailed");
     crate::click(cx, window, "media-indexing-toggle");
     cx.executor().advance_clock(viewer::SAVE_DELAY);
@@ -734,6 +738,7 @@ fn index_settings_switches_profiles_compute_vision_media_and_persists(cx: &mut T
     let saved = viewer::StateStore::at(state_path).load().unwrap();
     assert_eq!(saved.model_profile, Some(viewer::ModelProfile::FullBf16));
     assert_eq!(saved.compute_mode, viewer::ComputeMode::Cpu);
+    assert_eq!(saved.indexing_resources, viewer::IndexingResources::Low);
     assert_eq!(saved.vision_detail, viewer::VisionDetail::Detailed);
     assert_eq!(saved.media_indexing, viewer::MediaIndexing::Disabled);
 

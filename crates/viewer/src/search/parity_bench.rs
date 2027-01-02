@@ -20,7 +20,7 @@ use super::backend::{self, SearchBackend};
 use super::encoder::format_passage;
 use super::hybrid::{self, SearchScope};
 use super::index::{self, Index};
-use super::pack::{self, ModelProfile, SearchSettings};
+use super::pack::{self, IndexingResources, ModelProfile, SearchSettings};
 use super::results::{Hit, MatchProvenance, Query};
 
 const DOCS: &[(&str, &str)] = &[
@@ -636,6 +636,7 @@ fn run_profile(
     let cancel = AtomicBool::new(false);
     let settings = SearchSettings {
         profile,
+        resources: IndexingResources::Max,
         ..SearchSettings::default()
     };
     let vision_tokens = settings.vision_detail.max_tokens();

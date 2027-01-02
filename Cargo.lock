@@ -8851,6 +8851,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
 dependencies = [
  "libc",
+ "memchr",
+ "ntapi",
  "objc2-core-foundation",
  "objc2-io-kit",
  "windows 0.62.2",
@@ -9691,6 +9693,7 @@ dependencies = [
  "strikebrain-mermaid",
  "symphonia",
  "symphonia-opus",
+ "sysinfo 0.40.5",
  "tempfile",
  "ureq",
  "url",

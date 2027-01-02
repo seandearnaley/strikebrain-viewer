@@ -22,7 +22,9 @@ use gpui_kit::{
 
 use super::ExplorerPanel;
 use crate::explorer_panel::grouped;
-use crate::search::{self, ComputeMode, ModelProfile, ModelStatus, SearchSettings, VisionDetail};
+use crate::search::{
+    self, ComputeMode, IndexingResources, ModelProfile, ModelStatus, SearchSettings, VisionDetail,
+};
 use crate::stage::gallery::disk_cache;
 use crate::theme::TABULAR_FIGURES;
 
@@ -184,7 +186,7 @@ impl IndexSettingsView {
 
 impl Render for IndexSettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body_height = (window.viewport_size().height - px(185.)).clamp(px(330.), px(450.));
+        let body_height = (window.viewport_size().height - px(160.)).clamp(px(340.), px(470.));
         let panel = self.panel.clone();
         let this = panel.read(cx);
         match this.content.settings.as_ref() {
@@ -455,6 +457,22 @@ impl ExplorerPanel {
         let barrier = Self::stop_search(cx);
         self.stop_active_library();
         self.content.search_settings.compute = compute;
+        self.state.update(cx, |_, cx| cx.notify());
+        self.emit_model_state(cx);
+        self.reload_after_settings_change(barrier, cx);
+    }
+
+    pub(crate) fn select_indexing_resources(
+        &mut self,
+        resources: IndexingResources,
+        cx: &mut Context<Self>,
+    ) {
+        if self.content.search_settings.resources == resources {
+            return;
+        }
+        let barrier = Self::stop_search(cx);
+        self.stop_active_library();
+        self.content.search_settings.resources = resources;
         self.state.update(cx, |_, cx| cx.notify());
         self.emit_model_state(cx);
         self.reload_after_settings_change(barrier, cx);
@@ -788,8 +806,8 @@ impl ExplorerPanel {
         let model_card = v_flex()
             .w_full()
             .px_3()
-            .py_2p5()
-            .gap_2()
+            .py_2()
+            .gap_1p5()
             .rounded(theme.radius_lg)
             .bg(theme.secondary)
             .border_1()
@@ -812,6 +830,11 @@ impl ExplorerPanel {
                 cx,
             ))
             .child(Self::setting_row(
+                "Resources",
+                Self::resources_switcher(panel, settings.resources),
+                cx,
+            ))
+            .child(Self::setting_row(
                 "Image detail",
                 Self::vision_switcher(panel, settings.vision_detail),
                 cx,
@@ -819,7 +842,7 @@ impl ExplorerPanel {
             .child(Self::media_toggle(panel, settings.media_enabled))
             .child(
                 v_flex()
-                    .gap_2()
+                    .gap_1p5()
                     .pt_2()
                     .border_t_1()
                     .border_color(theme.border)
@@ -833,15 +856,15 @@ impl ExplorerPanel {
             .min_h_0()
             .overflow_y_scrollbar()
             .pr_1()
-            .gap_2p5()
+            .gap_2()
             .child(model_card);
 
         if has_cache_card {
             let mut card = v_flex()
                 .w_full()
                 .px_3()
-                .py_2p5()
-                .gap_2()
+                .py_2()
+                .gap_1p5()
                 .rounded(theme.radius_lg)
                 .bg(theme.secondary)
                 .border_1()
@@ -934,6 +957,30 @@ impl ExplorerPanel {
                 })
         });
         ButtonGroup::new("compute-mode")
+            .small()
+            .compact()
+            .children(buttons)
+            .into_any_element()
+    }
+
+    fn resources_switcher(panel: &Entity<Self>, active: IndexingResources) -> AnyElement {
+        let buttons = IndexingResources::ALL.map(|resources| {
+            let id = match resources {
+                IndexingResources::Low => "resources-low",
+                IndexingResources::Balanced => "resources-balanced",
+                IndexingResources::Max => "resources-max",
+            };
+            let switch_panel = panel.clone();
+            Button::new(id)
+                .label(resources.label())
+                .selected(resources == active)
+                .on_click(move |_, _, cx| {
+                    switch_panel.update(cx, |this, cx| {
+                        this.select_indexing_resources(resources, cx);
+                    });
+                })
+        });
+        ButtonGroup::new("indexing-resources")
             .small()
             .compact()
             .children(buttons)

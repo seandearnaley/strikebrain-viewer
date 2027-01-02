@@ -50,10 +50,17 @@ pub(crate) struct InvocationContextSnapshot {
     pub(crate) has_media: bool,
     pub(crate) selected_count: usize,
     pub(crate) active_folder_layout: Option<crate::FolderLayout>,
+    pub(crate) indexing_resources: crate::IndexingResources,
 }
 
 impl InvocationContextSnapshot {
-    pub(crate) fn capture(state: &AppState, has_media: bool, window: &Window, cx: &App) -> Self {
+    pub(crate) fn capture(
+        state: &AppState,
+        has_media: bool,
+        indexing_resources: crate::IndexingResources,
+        window: &Window,
+        cx: &App,
+    ) -> Self {
         let origin_focus = window.focused(cx);
         let available_actions: HashSet<&'static str> = window
             .available_actions(cx)
@@ -84,6 +91,7 @@ impl InvocationContextSnapshot {
             has_media,
             selected_count: state.selected_count(),
             active_folder_layout,
+            indexing_resources,
         }
     }
 
@@ -223,9 +231,11 @@ impl Drop for CommandPaletteView {
     }
 }
 
-struct PaletteLaunch {
-    mode: PaletteMode,
-    initial_query: Option<String>,
+pub(crate) struct PaletteLaunch {
+    pub(crate) mode: PaletteMode,
+    pub(crate) initial_query: Option<String>,
+    pub(crate) has_media: bool,
+    pub(crate) indexing_resources: crate::IndexingResources,
 }
 
 impl CommandPaletteView {
@@ -518,7 +528,11 @@ impl CommandPaletteView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let prompt = build_sub_prompt(command_id, self.state.read(cx));
+        let prompt = build_sub_prompt(
+            command_id,
+            self.state.read(cx),
+            self.snapshot.indexing_resources,
+        );
         self.sub_prompt = Some(prompt);
         self.needs_focus = true;
         self.command_state
@@ -1142,6 +1156,7 @@ fn supports_sub_prompt(command_id: &str) -> bool {
             | "storage.set_chart_type"
             | "search.open_smart_view"
             | "search.open_concept"
+            | "index.set_resources"
     )
 }
 
@@ -1190,7 +1205,11 @@ fn parse_compass_axes_input(
     clippy::too_many_lines,
     reason = "declarative sub-prompt option tables for parameterized palette commands"
 )]
-fn build_sub_prompt(command_id: &'static str, state: &AppState) -> SubPrompt {
+fn build_sub_prompt(
+    command_id: &'static str,
+    state: &AppState,
+    indexing_resources: crate::IndexingResources,
+) -> SubPrompt {
     match command_id {
         "view.set_folder_layout" => SubPrompt {
             command_id,
@@ -1421,6 +1440,35 @@ fn build_sub_prompt(command_id: &'static str, state: &AppState) -> SubPrompt {
                 })
                 .collect(),
         },
+        "index.set_resources" => SubPrompt {
+            command_id,
+            title: "Indexing Resources",
+            placeholder: "Choose indexing resource budget…",
+            input_mode: SubPromptInput::ChoicesOnly,
+            choices: [
+                (
+                    crate::IndexingResources::Low,
+                    "low",
+                    "Minimal CPU, GPU & memory",
+                ),
+                (
+                    crate::IndexingResources::Balanced,
+                    "balanced",
+                    "Adapts to system load",
+                ),
+                (crate::IndexingResources::Max, "max", "Full speed"),
+            ]
+            .into_iter()
+            .map(|(level, arg, summary)| {
+                let detail = if indexing_resources == level {
+                    format!("{summary} · Active")
+                } else {
+                    summary.to_owned()
+                };
+                SubChoice::new(level.label(), Some(detail), json!({ "resources": arg }))
+            })
+            .collect(),
+        },
         _ => SubPrompt {
             command_id,
             title: command_id,
@@ -1536,9 +1584,7 @@ fn search_tree_quick_open(
 
 pub(crate) fn open(
     state: Entity<AppState>,
-    has_media: bool,
-    mode: PaletteMode,
-    initial_query: Option<String>,
+    launch: PaletteLaunch,
     execute: impl Fn(&'static str, Value, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -1546,21 +1592,15 @@ pub(crate) fn open(
     if window.has_active_dialog(cx) {
         return;
     }
-    let snapshot = InvocationContextSnapshot::capture(state.read(cx), has_media, window, cx);
+    let snapshot = InvocationContextSnapshot::capture(
+        state.read(cx),
+        launch.has_media,
+        launch.indexing_resources,
+        window,
+        cx,
+    );
     let execute: ExecuteFn = Rc::new(execute);
-    let body = cx.new(|cx| {
-        CommandPaletteView::new(
-            state,
-            PaletteLaunch {
-                mode,
-                initial_query,
-            },
-            snapshot,
-            execute,
-            window,
-            cx,
-        )
-    });
+    let body = cx.new(|cx| CommandPaletteView::new(state, launch, snapshot, execute, window, cx));
     window.open_dialog(cx, move |dialog, _, _| {
         let body = body.clone();
         dialog
@@ -1615,7 +1655,13 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let state = view.read(cx).state().read(cx);
-            let shown = InvocationContextSnapshot::capture(state, false, window, cx);
+            let shown = InvocationContextSnapshot::capture(
+                state,
+                false,
+                crate::IndexingResources::Balanced,
+                window,
+                cx,
+            );
             let search = shown.shortcuts_by_action.get(OpenSearch.name());
             let first = KeymapState::format_for_platform("secondary-k");
             assert_eq!(search, Some(&first));
@@ -1831,5 +1877,25 @@ mod tests {
             entry,
             PaletteEntry::QuickFile { name, .. } if name == "needle_at_26000.txt"
         )));
+    }
+
+    #[gpui_kit::test]
+    fn indexing_resources_palette_sub_prompt_switches_budget(cx: &mut TestAppContext) {
+        let indexed = Indexed::new(&[("alpha.txt", along(0, 1, 1.0))]);
+        let (handle, view) = indexed.open(cx, FolderLayout::Gallery);
+
+        open_palette(cx, handle);
+        type_and_confirm(cx, handle, "Set Indexing Resources");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("palette-sub-prompt").is_some());
+        })
+        .expect("sub-prompt open");
+
+        type_and_confirm(cx, handle, "Low");
+        let resources = cx.read_entity(&view, |app, cx| {
+            app.explorer_entity().read(cx).search_settings().resources
+        });
+        assert_eq!(resources, crate::IndexingResources::Low);
     }
 }

@@ -95,10 +95,19 @@ pub(in crate::video) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub(super) struct Request<'a> {
     cancel: &'a AtomicBool,
     deadline: Instant,
+    max_threads: Option<usize>,
 }
 
 impl<'a> Request<'a> {
     pub(super) fn new(cancel: &'a AtomicBool, frames: usize) -> Self {
+        Self::with_threads(cancel, frames, None)
+    }
+
+    pub(super) fn with_threads(
+        cancel: &'a AtomicBool,
+        frames: usize,
+        max_threads: Option<usize>,
+    ) -> Self {
         let seconds = if frames <= crate::video::thumb::CONTACT_FRAMES {
             4
         } else {
@@ -107,6 +116,7 @@ impl<'a> Request<'a> {
         Self {
             cancel,
             deadline: Instant::now() + Duration::from_secs(seconds),
+            max_threads,
         }
     }
 
@@ -200,6 +210,7 @@ impl<'a> Request<'a> {
         let probe = Self {
             cancel: self.cancel,
             deadline: self.deadline.min(Instant::now() + PROBE_TIME),
+            max_threads: self.max_threads,
         };
         let bytes = probe
             .run(&mut command, PROBE_BYTES)
@@ -264,6 +275,9 @@ impl<'a> Request<'a> {
     ) -> Result<Vec<u8>> {
         let mut cmd = Command::new(resolve_media_tool("ffmpeg"));
         cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+        if let Some(threads) = self.max_threads {
+            cmd.args(["-threads", &threads.max(1).to_string()]);
+        }
         let mut filter = String::new();
         let start = times[0];
         if times.len() == 1 {
@@ -280,6 +294,9 @@ impl<'a> Request<'a> {
             "{filter}scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
         );
         let sync_flag = if legacy_vsync { "-vsync" } else { "-fps_mode" };
+        if let Some(threads) = self.max_threads {
+            cmd.args(["-threads", &threads.max(1).to_string()]);
+        }
         cmd.args([
             "-map",
             "0:v:0",
@@ -495,6 +512,7 @@ mod tests {
             let request = Request {
                 cancel: &stop,
                 deadline: Instant::now() + Duration::from_millis(200),
+                max_threads: None,
             };
             let err = request.finish(&mut child, 4096).unwrap_err();
             let expected = if cancelled { "cancelled" } else { "timed out" };

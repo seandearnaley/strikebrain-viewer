@@ -488,6 +488,16 @@ pub(crate) fn extract_sampled_frames(
     max_dim: u32,
     cancel: &AtomicBool,
 ) -> Result<(VideoMetadata, Vec<DecodedVideoFrame>)> {
+    extract_sampled_frames_with_threads(path, max_frames, max_dim, None, cancel)
+}
+
+fn extract_sampled_frames_with_threads(
+    path: &Path,
+    max_frames: usize,
+    max_dim: u32,
+    max_threads: Option<usize>,
+    cancel: &AtomicBool,
+) -> Result<(VideoMetadata, Vec<DecodedVideoFrame>)> {
     ensure!(!cancel.load(Ordering::Relaxed), "Media request cancelled");
     let target = max_frames.max(1);
     let native = open_container(path, open_video(path)?).and_then(|mut format| {
@@ -498,7 +508,7 @@ pub(crate) fn extract_sampled_frames(
         Ok(native) => native,
         // A container, or a codec in one, that is not read here.
         Err(err) => {
-            let tools = external::Request::new(cancel, target);
+            let tools = external::Request::with_threads(cancel, target, max_threads);
             let mut meta = tools.probe(path).with_context(|| err.to_string())?;
             meta.turn(mp4_rotation_degrees(path));
             let frames = tools.frames(path, meta.duration_ms, target, max_dim)?;
@@ -531,8 +541,12 @@ pub(crate) fn extract_sampled_frames(
     if frames.is_empty()
         || (target == MAX_STAGE_FRAMES && meta.duration_ms > 15_000 && gap > meta.duration_ms / 4)
     {
-        let fallback =
-            external::Request::new(cancel, target).frames(path, meta.duration_ms, target, max_dim);
+        let fallback = external::Request::with_threads(cancel, target, max_threads).frames(
+            path,
+            meta.duration_ms,
+            target,
+            max_dim,
+        );
         if frames.is_empty() {
             frames = fallback?;
             used_external = true;
@@ -592,9 +606,18 @@ pub(crate) fn extract_index_frames(
     max_frames: usize,
     cancel: &AtomicBool,
 ) -> Result<(VideoMetadata, Vec<DecodedVideoFrame>)> {
-    // Request a denser pool and deduplicate near-identical static frames.
+    extract_index_frames_with_threads(path, max_frames, None, cancel)
+}
+
+pub(crate) fn extract_index_frames_with_threads(
+    path: &Path,
+    max_frames: usize,
+    max_threads: Option<usize>,
+    cancel: &AtomicBool,
+) -> Result<(VideoMetadata, Vec<DecodedVideoFrame>)> {
     let pool_size = max_frames.saturating_mul(2).min(24).max(max_frames);
-    let (meta, pool) = extract_sampled_frames(path, pool_size, 512, cancel)?;
+    let (meta, pool) =
+        extract_sampled_frames_with_threads(path, pool_size, 512, max_threads, cancel)?;
     if pool.len() <= 1 {
         return Ok((meta, pool));
     }
