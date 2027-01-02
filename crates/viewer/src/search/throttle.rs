@@ -354,8 +354,7 @@ fn detect_os_flags() -> (bool, bool) {
     #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         let low_power = std::fs::read_to_string("/sys/firmware/acpi/platform_profile")
-            .ok()
-            .is_some_and(|raw| raw.trim() == "low-power");
+            .is_ok_and(|raw| raw.trim() == "low-power");
         (false, low_power)
     }
 }
