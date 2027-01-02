@@ -1443,31 +1443,18 @@ fn build_sub_prompt(
         "index.set_resources" => SubPrompt {
             command_id,
             title: "Indexing Resources",
-            placeholder: "Choose indexing resource budget…",
+            placeholder: "Choose indexing resources…",
             input_mode: SubPromptInput::ChoicesOnly,
-            choices: [
-                (
-                    crate::IndexingResources::Low,
-                    "low",
-                    "Minimal CPU, GPU & memory",
-                ),
-                (
-                    crate::IndexingResources::Balanced,
-                    "balanced",
-                    "Adapts to system load",
-                ),
-                (crate::IndexingResources::Max, "max", "Full speed"),
-            ]
-            .into_iter()
-            .map(|(level, arg, summary)| {
-                let detail = if indexing_resources == level {
-                    format!("{summary} · Active")
-                } else {
-                    summary.to_owned()
-                };
-                SubChoice::new(level.label(), Some(detail), json!({ "resources": arg }))
-            })
-            .collect(),
+            choices: crate::IndexingResources::ALL
+                .into_iter()
+                .map(|level| {
+                    SubChoice::new(
+                        level.label(),
+                        (indexing_resources == level).then(|| "Active".to_owned()),
+                        json!({ "resources": level.id() }),
+                    )
+                })
+                .collect(),
         },
         _ => SubPrompt {
             command_id,
@@ -1883,6 +1870,23 @@ mod tests {
     fn indexing_resources_palette_sub_prompt_switches_budget(cx: &mut TestAppContext) {
         let indexed = Indexed::new(&[("alpha.txt", along(0, 1, 1.0))]);
         let (handle, view) = indexed.open(cx, FolderLayout::Gallery);
+
+        cx.read_entity(&view, |app, cx| {
+            let prompt = super::build_sub_prompt(
+                "index.set_resources",
+                app.state().read(cx),
+                crate::IndexingResources::Balanced,
+            );
+            let details: Vec<(&str, Option<&str>)> = prompt
+                .choices
+                .iter()
+                .map(|c| (c.label.as_str(), c.detail.as_deref()))
+                .collect();
+            assert_eq!(
+                details,
+                [("Low", None), ("Balanced", Some("Active")), ("Max", None),]
+            );
+        });
 
         open_palette(cx, handle);
         type_and_confirm(cx, handle, "Set Indexing Resources");
